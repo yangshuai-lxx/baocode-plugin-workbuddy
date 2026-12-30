@@ -1,0 +1,392 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { findExecutable, type KernelHostContext } from "@baocode/kernel-sdk";
+import { accountsFor, createAccountsHandler, resetAccounts, runAccountAction } from "../src/accounts.ts";
+import { profileFor } from "../src/profiles.ts";
+
+const roots: string[] = [];
+afterEach(async () => {
+  resetAccounts();
+  for (const root of roots.splice(0)) {
+    // On Windows the fixture may still have its working directory open.
+    for (let i = 0; ; i++) {
+      try { rmSync(root, { recursive: true, force: true }); break; }
+      catch (error) {
+        if (i >= 10) throw error;
+        await Bun.sleep(50);
+      }
+    }
+  }
+});
+
+// Stand-in for both distributions. Never launch a browser or accept a path outside the test profile.
+const cli = String.raw`
+const fs = require('node:fs');
+const path = require('node:path');
+const env = process.env;
+const root = env.WB_TEST_ROOT;
+const file = env.CODEBUDDY_AUTH_FILE_PATH;
+if (![file, env.HOME, env.CODEBUDDY_CONFIG_DIR].every(p => p.startsWith(path.join(root, 'plugin') + path.sep))) process.exit(1);
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const { request_id, request } = JSON.parse(line);
+  let response = {success: true};
+  if (request.subtype === 'get_auth_methods') response = { authMethods: [{ id: 'mock' }] };
+  if (request.subtype === 'authenticate') {
+    const uid = env.WB_TEST_UID;
+    if (uid !== 'missing') fs.writeFileSync(file, JSON.stringify({account: {uid}, auth: {accessToken: 'offline-auth'}}));
+    response = { success: uid !== 'failed', userinfo: {userNickname: 'Example', token: 'offline-auth'} };
+  }
+  if (request.subtype === 'logout') {
+    fs.writeFileSync(path.join(root, 'logout'), file);
+    response.success = env.WB_TEST_UID !== 'failed';
+  }
+  process.stdout.write(JSON.stringify({type:'control_response',response:{request_id,subtype:'success',response}}) + '\n');
+});
+`;
+
+function fixture(backend: "cli" | "desktop" = "cli") {
+  const root = mkdtempSync(join(tmpdir(), "wb-accounts-"));
+  roots.push(root);
+  const pluginDataDir = join(root, "plugin");
+  const configDir = join(root, "external");
+  const index = join(pluginDataDir, `accounts-${backend}.json`);
+  const command = join(root, "app", "resources", "app.asar.unpacked", "cli", "bin", backend === "cli" ? "codebuddy.cjs" : "codebuddy");
+  mkdirSync(dirname(command), { recursive: true });
+  mkdirSync(configDir);
+  writeFileSync(command, cli);
+  writeFileSync(join(dirname(dirname(command)), "product.json"), JSON.stringify({ genieVersion: "5.13.2" }));
+  const nodePath = findExecutable("node", { env: process.env });
+  if (!nodePath) throw new Error("Node.js is required for the offline CLI fixture.");
+  const vault = new Map<string, string>();
+  const input: (string | null)[] = [];
+  const prompts: Record<string, unknown>[] = [];
+  const updates: unknown[] = [];
+  const events: string[] = [];
+  const busy = new Set<string>();
+  const stop = new AbortController();
+  const host = {
+    config: { runtimeMode: backend, appPath: command, cliPath: command, configDir, nodePath },
+    pluginDataDir, locale: "zh-CN",
+    env: {
+      WB_TEST_ROOT: root, WB_TEST_UID: "first", CODEBUDDY_AUTH_FILE_PATH: join(configDir, "external.info"),
+      ...(process.env.SystemRoot && { SystemRoot: process.env.SystemRoot }),
+    },
+    getSecret: async (key: string) => vault.get(key) ?? null,
+    setSecret: async (key: string, value: string) => { vault.set(key, value); },
+    deleteSecret: async (key: string) => { vault.delete(key); },
+    promptInput: async (options: Record<string, unknown>) => { prompts.push(options); return input.shift() ?? null; },
+    reportAccountsUpdated: (snapshot: unknown) => updates.push(snapshot),
+    log: (_level: string, message: string) => events.push(message),
+  };
+  const ctx = host as unknown as KernelHostContext;
+  const hooks = {
+    changed: () => { events.push("changed"); },
+    inUse: (id: string) => busy.has(id), signal: stop.signal,
+    refreshQuota: async (_ctx: KernelHostContext, id?: string, signal?: AbortSignal) => {
+      events.push(`refresh:${id}`);
+      return { ok: !signal?.aborted };
+    },
+  };
+  const api = createAccountsHandler(hooks);
+  const signal = new AbortController().signal;
+  const action = (id: string, params: Record<string, unknown> = {}) => runAccountAction(ctx, id, params, signal, hooks);
+  const store = accountsFor(ctx);
+  const addKey = async (label: string) => {
+    input.push(`test-value-${label}`);
+    const result = await action("add-api-key", { label });
+    expect(result.ok).toBe(true);
+    return store.current()!.id;
+  };
+  return { root, ctx, host, input, prompts, updates, events, stop, api, signal, action, addKey, vault, busy, store, index };
+}
+
+describe("WorkBuddy account storage and SDK actions", () => {
+  test("uses only secret prompts and the keychain, rejects duplicates and restores account metadata on restart", async () => {
+    const f = fixture();
+    f.input.push("2", "test-value-first");
+    const result = await f.api.add(f.ctx, {}, f.signal);
+    expect(result.ok).toBe(true);
+    expect(f.prompts.at(-1)?.secret).toBe(true);
+    const { id } = f.store.current()!;
+    expect([...f.vault.keys()]).toEqual([`workbuddy.apiKey.${id}`]);
+    f.input.push("test-value-first");
+    expect((await f.action("add-api-key")).ok).toBe(false);
+    expect(f.vault.size).toBe(1);
+    expect((await f.api.rename(f.ctx, id, "  Primary  ")).ok).toBe(true);
+    expect((await f.api.rename(f.ctx, id, "   ")).ok).toBe(false);
+    expect((await f.api.setBalance(f.ctx, "round-robin")).ok).toBe(true);
+    expect((await f.api.setBalance(f.ctx, "constructor")).ok).toBe(false);
+    expect(JSON.stringify([result, f.updates, f.events, readFileSync(f.index, "utf8")])).not.toContain("test-value-");
+    expect(readdirSync(f.host.pluginDataDir)).toEqual(["accounts-cli.json"]);
+    if (process.platform !== "win32") expect(statSync(f.index).mode & 0o777).toBe(0o600);
+    expect(f.events).toEqual(["changed", "changed"]);
+    resetAccounts();
+    const snapshot = await f.api.list(f.ctx);
+    expect(snapshot).toMatchObject({ activeAccountId: id, balanceStrategy: "round-robin", supportsConcurrent: true });
+    expect(snapshot.accounts[0]).toMatchObject({ id, label: "Primary", active: true, status: "ready" });
+    expect(accountsFor(f.ctx, "desktop").slots).toHaveLength(0);
+    expect((await f.action("sign-out")).ok).toBe(false);
+    f.busy.add(id);
+    const blocked = await f.api.remove(f.ctx, id);
+    expect(blocked.ok).toBe(false);
+    expect(JSON.stringify(blocked.message)).toContain("关闭");
+    expect(f.vault.size).toBe(1);
+    f.busy.clear();
+    expect((await f.api.remove(f.ctx, id)).ok).toBe(true);
+    expect(f.vault.size).toBe(0);
+    expect((await f.api.list(f.ctx)).accounts).toHaveLength(0);
+  });
+
+  test("new hosts provide a native method selector and a masked key field; cancel and bad names save nothing", async () => {
+    const f = fixture();
+    const forms: { fields: Record<string, unknown>[] }[] = [];
+    const answers = [null, { kind: "apiKey" }, { label: "New account", apiKey: "test-value-form" }, { label: "test-value-bad", apiKey: "test-value-bad" }];
+    Object.assign(f.host, { promptForm: async (form: typeof forms[number]) => { forms.push(form); return answers.shift(); } });
+    expect((await f.api.add(f.ctx, {}, f.signal)).ok).toBe(false);
+    expect((await f.api.add(f.ctx, {}, f.signal)).ok).toBe(true);
+    expect(forms[0]!.fields[0]).toMatchObject({ type: "enum", options: [{ value: "oauth" }, { value: "apiKey" }] });
+    expect(forms[2]!.fields.find((field) => field.key === "apiKey")).toMatchObject({ secret: true, required: true });
+    expect(f.store.current()?.label).toBe("New account");
+    expect((await f.action("add-api-key")).ok).toBe(false);
+    expect(f.prompts).toHaveLength(0);
+    expect(f.vault.size).toBe(1);
+    expect(JSON.stringify([forms, f.updates, readFileSync(f.index, "utf8")])).not.toContain("test-value-");
+  });
+
+  test("SDK and panel mutations share one lock, and configuration changes cancel delayed writes", async () => {
+    const f = fixture();
+    let finish!: (value: string) => void;
+    f.host.promptInput = () => new Promise<string>((resolve) => { finish = resolve; });
+    const pending = f.action("add-api-key");
+    expect((await f.api.add(f.ctx, { kind: "apiKey" }, f.signal)).ok).toBe(false);
+    expect((await f.api.setBalance(f.ctx, "fill-first")).ok).toBe(false);
+    f.stop.abort();
+    expect((await pending).ok).toBe(false);
+    finish("test-value-late");
+    await Promise.resolve();
+    expect(f.vault.size).toBe(0);
+    expect(existsSync(f.index)).toBe(false);
+    expect(f.updates).toHaveLength(0);
+  });
+
+  test("vault errors are redacted, failed writes roll back and a missing key is never activated", async () => {
+    const f = fixture();
+    const { setSecret, deleteSecret } = f.host;
+    Object.assign(f.host, { deleteSecret: undefined });
+    expect((await f.action("add-api-key")).ok).toBe(false);
+    expect(f.prompts).toHaveLength(0);
+    f.host.deleteSecret = deleteSecret;
+    f.host.setSecret = async (key, value) => { await setSecret(key, value); throw new Error(value); };
+    f.input.push("test-value-fail");
+    const failed = await f.action("add-api-key");
+    expect(failed.ok).toBe(false);
+    expect(JSON.stringify(failed)).not.toContain("test-value-fail");
+    expect(f.vault.size).toBe(0);
+    f.host.setSecret = setSecret;
+    const id = await f.addKey("kept");
+    f.host.deleteSecret = async (key) => { await deleteSecret(key); throw new Error("test-value-kept"); };
+    const notRemoved = await f.api.remove(f.ctx, id);
+    expect(notRemoved.ok).toBe(false);
+    expect(JSON.stringify(notRemoved)).not.toContain("test-value-kept");
+    expect(f.store.current()?.id).toBe(id);
+    expect(f.vault.size).toBe(1);
+    f.vault.clear();
+    expect((await f.api.list(f.ctx, { refresh: true })).accounts[0]?.status).toBe("signedOut");
+    expect((await f.api.activate(f.ctx, id)).ok).toBe(false);
+    expect(f.store.select().accountId).toBeNull();
+  });
+
+  test("out-of-band changes during keychain operations cannot overwrite the index or orphan a key", async () => {
+    const f = fixture();
+    const id = await f.addKey("one");
+    const old = readFileSync(f.index, "utf8");
+    const { setSecret, deleteSecret } = f.host;
+    f.host.setSecret = async (key, value) => { await setSecret(key, value); writeFileSync(f.index, old + " "); };
+    f.input.push("test-value-new");
+    expect((await f.action("add-api-key")).ok).toBe(false);
+    expect(f.vault.size).toBe(1);
+    expect(readFileSync(f.index, "utf8")).toBe(old + " ");
+    f.host.setSecret = setSecret;
+    writeFileSync(f.index, old);
+    f.host.deleteSecret = async (key) => { await deleteSecret(key); writeFileSync(f.index, old + "  "); };
+    expect((await f.api.remove(f.ctx, id)).ok).toBe(false);
+    expect(f.vault.size).toBe(1);
+    expect(f.store.current()?.id).toBe(id);
+    expect(readFileSync(f.index, "utf8")).toBe(old + "  ");
+  });
+
+  test("invalid IDs, corrupted and linked indexes fail closed without following external paths", async () => {
+    const f = fixture();
+    const id = await f.addKey("original");
+    const raw = readFileSync(f.index, "utf8");
+    expect((await f.api.remove(f.ctx, "../original")).ok).toBe(false);
+    for (const bad of [raw.replaceAll(id, "../outside"), raw.replace('"backend":"cli"', '"backend":"desktop"'), "{broken"]) {
+      resetAccounts();
+      writeFileSync(f.index, bad);
+      expect(accountsFor(f.ctx).slots).toHaveLength(0);
+      expect((await f.action("add-api-key")).ok).toBe(false);
+      expect(readFileSync(f.index, "utf8")).toBe(bad);
+    }
+    resetAccounts();
+    writeFileSync(f.index, raw);
+    linkSync(f.index, join(f.root, "linked-index"));
+    expect(accountsFor(f.ctx).slots).toHaveLength(0);
+    expect((await f.api.rename(f.ctx, id, "blocked")).ok).toBe(false);
+    expect(readFileSync(f.index, "utf8")).toBe(raw);
+  });
+});
+
+describe("Account selection and quota snapshots", () => {
+  test("rotates only on new conversations, pins concurrent selections and applies exclusion, disable, reordering and removal", async () => {
+    const f = fixture();
+    const a = await f.addKey("A");
+    const b = await f.addKey("B");
+    const c = await f.addKey("C");
+    expect((await f.api.activate(f.ctx, b)).ok).toBe(true);
+    expect(f.store.select().accountId).toBe(b);
+    expect(f.store.select({ exclude: [b] }).accountId).toBeNull();
+    expect((await f.api.setBalance(f.ctx, "round-robin")).ok).toBe(true);
+    for (let i = 0; i < 3; i++) {
+      await f.api.list(f.ctx);
+      expect(f.store.current()?.id).toBe(b);
+      expect(f.store.select().accountId).toBe(a);
+      expect(f.store.select({ sessionId: "preview", peek: true }).accountId).toBe(a);
+    }
+    const picks = await Promise.all(["one", "two", "one", "three", "four"].map((sessionId) => f.api.selectAccount(f.ctx, { sessionId })));
+    expect(picks.map((p) => p.accountId)).toEqual([a, b, a, c, a]);
+    expect(f.store.select({ sessionId: "one", exclude: [a, b] }).accountId).toBe(c);
+    expect(f.store.select({ sessionId: "one" }).accountId).toBe(c);
+    expect((await f.api.setEnabled(f.ctx, c, false)).ok).toBe(true);
+    expect(f.store.select({ sessionId: "one" }).accountId).not.toBe(c);
+    expect((await f.api.activate(f.ctx, c)).ok).toBe(false);
+    expect((await f.api.reorder(f.ctx, [b, b, c])).ok).toBe(false);
+    expect((await f.api.reorder(f.ctx, [c, b, a])).ok).toBe(true);
+    expect(f.store.select({ strategy: "fill-first" }).accountId).toBe(b);
+    expect((await f.api.setEnabled(f.ctx, b, false)).ok).toBe(true);
+    expect(f.store.current()?.id).toBe(a);
+    expect((await f.api.remove(f.ctx, a)).ok).toBe(true);
+    expect(f.store.select({ sessionId: "four" }).accountId).toBeNull();
+    expect(f.store.current()).toBeNull();
+    expect((await f.api.setEnabled(f.ctx, b, true)).ok).toBe(true);
+    expect(f.store.current()?.id).toBe(b);
+    resetAccounts();
+    expect(accountsFor(f.ctx).slots.map((s) => s.id)).toEqual([c, b]);
+  });
+
+  test("prefers actual remaining credits to unknown or zero, hides detail groups and ignores stale updates", async () => {
+    const f = fixture();
+    const a = await f.addKey("A");
+    const b = await f.addKey("B");
+    const c = await f.addKey("C");
+    const groups = ["Total", "Weekly"].map((name) => ({ name, description: null, buckets: [] }));
+    const update = (id: string, remaining: number, updatedAt = 2) => f.store.setQuota(id, { remaining, updatedAt, groups });
+    update(b, 0.25);
+    update(c, 0);
+    expect(f.store.select().accountId).toBe(c);
+    expect((await f.api.setBalance(f.ctx, "most-remaining")).ok).toBe(true);
+    expect(f.store.select({ sessionId: "sticky" }).accountId).toBe(b);
+    expect(f.store.select({ exclude: [b] }).accountId).toBe(a);
+    update(a, 1);
+    expect(f.store.select({ sessionId: "sticky" }).accountId).toBe(b);
+    expect(f.store.select({ sessionId: "new" }).accountId).toBe(a);
+    update(a, 0, 1);
+    expect(f.store.quotaFor(a)?.remaining).toBe(1);
+    expect(f.store.hasDetails).toBe(true);
+    expect(f.store.snapshot().accounts[0]?.quotaGroups).toHaveLength(1);
+    expect(f.store.quotaFor(a)?.groups).toHaveLength(2);
+    f.store.setDetails(true);
+    const refreshed = await f.api.refreshQuota(f.ctx, a);
+    expect(refreshed.accounts?.accounts[0]?.quotaGroups).toHaveLength(2);
+    expect(f.events.at(-1)).toBe(`refresh:${a}`);
+    expect(f.store.snapshot().accounts[2]?.status).toBe("limited");
+    update(b, 0, 3);
+    expect(f.store.select({ sessionId: "sticky" }).accountId).toBe(a);
+    update(a, 0, 3);
+    expect(f.store.select().accountId).toBeNull();
+    expect(f.store.select({ strategy: "fill-first" }).accountId).toBeNull();
+  });
+});
+
+describe("Isolated browser account lifecycle", () => {
+  test("reauthorizing an expired or missing login keeps the slot, display name and private history across a restart", async () => {
+    const f = fixture();
+    f.host.env.WB_TEST_UID = "opaque-user-id";
+    expect((await f.action("sign-in")).ok).toBe(true);
+    const slot = f.store.current()!;
+    const { authFile, homeDir } = profileFor(f.ctx, slot);
+    const history = join(homeDir, "fake-history");
+    writeFileSync(history, "kept");
+    expect((await f.api.rename(f.ctx, slot.id, "Primary")).ok).toBe(true);
+    writeFileSync(authFile, JSON.stringify({ account: { uid: "opaque-user-id" }, auth: { accessToken: "expired" } }));
+    expect((await f.action("sign-in")).ok).toBe(true);
+    expect(readFileSync(authFile, "utf8").includes("expired")).toBe(false);
+    expect(f.store.slots).toHaveLength(1);
+    rmSync(authFile);
+    writeFileSync(`${authFile}.logged-out`, "");
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+    expect((await f.action("sign-in")).ok).toBe(true);
+    const restored = accountsFor(f.ctx);
+    expect(restored.current()).toMatchObject({ id: slot.id, label: "Primary" });
+    expect(restored.slots).toHaveLength(1);
+    expect(readdirSync(dirname(homeDir))).toEqual([slot.id]);
+    expect(readFileSync(history, "utf8")).toBe("kept");
+    expect(existsSync(`${authFile}.logged-out`)).toBe(false);
+    expect(JSON.stringify(restored.snapshot())).not.toMatch(/identity|opaque-user-id|offline-auth/);
+    expect(readFileSync(f.index, "utf8")).not.toMatch(/opaque-user-id|offline-auth/);
+  });
+
+  test.each(["desktop", "cli"] as const)("%s signs in to fresh profiles, rejects concurrent use and logs out only the current account", async (backend) => {
+    const f = fixture(backend);
+    const external = f.host.env.CODEBUDDY_AUTH_FILE_PATH;
+    writeFileSync(external, JSON.stringify({ auth: { accessToken: "unrelated" }, account: { uid: "external" } }));
+    f.input.push("1");
+    const added = await f.api.add(f.ctx, {}, f.signal);
+    expect(added.ok).toBe(true);
+    const first = f.store.current()!;
+    const initial = profileFor(f.ctx, first);
+    const original = readFileSync(initial.authFile, "utf8");
+    expect(first.label).toBe("Example");
+    f.busy.add(first.id);
+    expect((await f.action("sign-in")).ok).toBe(false);
+    f.busy.clear();
+    for (const uid of ["failed", "missing"]) {
+      f.host.env.WB_TEST_UID = uid;
+      expect((await f.action("sign-in")).ok).toBe(false);
+      expect(f.store.current()?.id).toBe(first.id);
+      expect(readFileSync(initial.authFile, "utf8")).toBe(original);
+      expect(readdirSync(dirname(initial.homeDir))).toEqual([first.id]);
+    }
+    f.host.env.WB_TEST_UID = "second";
+    expect((await f.action("sign-in", { label: "Second" })).ok).toBe(true);
+    const second = f.store.current()!;
+    const other = profileFor(f.ctx, second);
+    expect(second.id).not.toBe(first.id);
+    expect((await f.action("sign-out", { accountId: first.id })).ok).toBe(false);
+    f.busy.add(second.id);
+    expect((await f.action("sign-out")).ok).toBe(false);
+    expect(existsSync(join(f.root, "logout"))).toBe(false);
+    f.busy.clear();
+    f.host.env.WB_TEST_UID = "failed";
+    expect((await f.action("sign-out")).ok).toBe(false);
+    expect(f.store.current()?.id).toBe(second.id);
+    f.host.env.WB_TEST_UID = "second";
+    expect((await f.action("sign-out")).ok).toBe(true);
+    expect(readFileSync(join(f.root, "logout"), "utf8")).toBe(other.authFile);
+    expect(existsSync(other.homeDir)).toBe(false);
+    expect(readFileSync(initial.authFile, "utf8")).toBe(original);
+    expect(f.store.current()?.id).toBe(first.id);
+    writeFileSync(`${initial.authFile}.logged-out`, "");
+    expect(f.store.select({ strategy: "fill-first" }).accountId).toBeNull();
+    expect(f.store.snapshot().accounts[0]?.status).toBe("signedOut");
+    expect((await f.action("sign-out")).ok).toBe(false);
+    expect((await f.api.remove(f.ctx, first.id)).ok).toBe(true);
+    expect(existsSync(initial.homeDir)).toBe(false);
+    expect(existsSync(external)).toBe(true);
+    expect(JSON.stringify([added, f.events, f.updates, readFileSync(f.index, "utf8")])).not.toMatch(/offline-auth|unrelated/);
+  }, 15_000);
+});

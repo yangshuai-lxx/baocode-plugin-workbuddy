@@ -1,0 +1,268 @@
+{
+  "name": "baocode-plugin-workbuddy",
+  "version": "0.1.0",
+  "description": "BaoCode plugin for WorkBuddy Desktop and the standalone CodeBuddy CLI on Windows, macOS, and Linux",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy.git"
+  },
+  "homepage": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy#readme",
+  "bugs": {
+    "url": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy/issues"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@baocode/kernel-sdk": "^0.1.0"
+  },
+  "baocode": {
+    "type": "kernel",
+    "apiVersion": 2,
+    "id": "workbuddy",
+    "label": "WorkBuddy",
+    "description": {
+      "en": "WorkBuddy Desktop or standalone CodeBuddy CLI with isolated accounts, credit tracking, daily check-in and custom models",
+      "zh": "接入 WorkBuddy 桌面端或独立 CodeBuddy CLI，支持账号隔离与切换、积分查询、每日签到和自定义模型"
+    },
+    "icon": {
+      "svg": "./icon.svg"
+    },
+    "entry": "./src/index.ts",
+    "protocolMode": "claude-stream",
+    "supportsRemote": false,
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "capabilities": [
+      "model",
+      "mode",
+      "permission",
+      "effort",
+      "commands",
+      "context",
+      "usage",
+      "queue",
+      "watchEdits",
+      "rewind",
+      "rename",
+      "images",
+      "mcp",
+      "subagents",
+      "auxiliary",
+      "auth",
+      "accounts",
+      "quota",
+      "actions",
+      "statusPanel",
+      "claudeStream"
+    ],
+    "accounts": {
+      "strategies": ["manual", "fill-first", "round-robin", "most-remaining"],
+      "defaultStrategy": "manual",
+      "canToggle": true,
+      "canActivate": true,
+      "canRename": true,
+      "canReorder": true,
+      "supportsConcurrent": true
+    },
+    "configSchema": {
+      "autoCheckin": {
+        "type": "boolean",
+        "default": true,
+        "group": { "en": "Accounts", "zh": "账号与积分" },
+        "title": { "en": "Daily automatic check-in", "zh": "每日自动签到" },
+        "description": {
+          "en": "Check in once per day for enabled browser accounts on the selected runtime. If BaoCode was closed, check today's status on startup. Turn off for manual check-in only.",
+          "zh": "每天为当前运行环境中已启用的浏览器账号签到。启动时自动检查当天是否漏签，关闭后仍可手动签到。"
+        }
+      },
+      "defaultModel": {
+        "type": "string",
+        "group": {
+          "en": "Model",
+          "zh": "模型设置"
+        },
+        "title": {
+          "en": "Default model ID",
+          "zh": "默认模型 ID"
+        },
+        "description": {
+          "en": "Model ID used when BaoCode is set to Default. Leave blank to prefer the first custom model in the active data directory, then the CLI's active model.",
+          "zh": "当模型选择器为「默认」时使用的模型 ID。留空会优先选择当前数据目录中的首个自定义模型，其次使用 CLI 当前模型。"
+        },
+        "placeholder": {
+          "en": "e.g. custom-local:deepseek-v4.1-flash (leave empty for auto)",
+          "zh": "例如 custom-local:deepseek-v4.1-flash（留空自动选择）"
+        }
+      },
+      "runtimeMode": {
+        "type": "enum",
+        "enum": ["auto", "desktop", "cli"],
+        "default": "auto",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "Runtime mode",
+          "zh": "运行模式"
+        },
+        "description": {
+          "en": "Choose which installation BaoCode uses. Auto uses WorkBuddy Desktop when installed and discovers the standalone CodeBuddy CLI otherwise.",
+          "zh": "选择 BaoCode 使用的运行环境。自动模式优先使用 WorkBuddy 桌面端，未安装桌面端时查找独立 CodeBuddy CLI。"
+        },
+        "enumLabels": {
+          "auto": { "en": "Auto (desktop first)", "zh": "自动（桌面端优先）" },
+          "desktop": { "en": "WorkBuddy Desktop only", "zh": "仅 WorkBuddy 桌面端" },
+          "cli": { "en": "Standalone CodeBuddy CLI only", "zh": "仅独立 CodeBuddy CLI" }
+        }
+      },
+      "cliPath": {
+        "type": "string",
+        "pathKind": "file",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "Standalone CodeBuddy CLI path",
+          "zh": "独立 CodeBuddy CLI 路径"
+        },
+        "description": {
+          "en": "Leave blank to detect an existing native or npm installation. If none is found, choose the standalone runtime to install the official CLI without Node.js.",
+          "zh": "留空自动查找原生版或 npm 版。未安装时选择独立 CLI 模式，可在插件面板安装免 Node.js 的官方版本。"
+        }
+      },
+      "appPath": {
+        "type": "string",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "WorkBuddy application path",
+          "zh": "WorkBuddy 应用路径"
+        },
+        "description": {
+          "en": "Choose the installation directory or macOS .app bundle. You can also type the path to the executable, bundled cli directory, or bin/codebuddy. Leave blank for auto-detection.",
+          "zh": "可选择安装目录或 macOS .app，也可手动输入可执行文件、内置 cli 目录或 bin/codebuddy 的路径。留空自动检测。"
+        },
+        "placeholder": {
+          "en": "Auto-detect (e.g. C:\\Program Files\\WorkBuddy, /Applications/WorkBuddy.app, /opt/apps/workbuddy)",
+          "zh": "留空自动检测（如 C:\\Program Files\\WorkBuddy、/Applications/WorkBuddy.app、/opt/apps/workbuddy）"
+        },
+        "pathKind": "directory"
+      },
+      "configDir": {
+        "type": "string",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "Data directory",
+          "zh": "数据目录"
+        },
+        "description": {
+          "en": "Source directory for models.json and offline model metadata. Defaults to ~/.workbuddy or ~/.codebuddy. Plugin accounts use separate private profiles.",
+          "zh": "自定义模型与离线模型列表的来源目录，默认使用 ~/.workbuddy 或 ~/.codebuddy。插件登录单独保存。"
+        },
+        "pathKind": "directory"
+      },
+      "nodePath": {
+        "type": "string",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "Node.js executable",
+          "zh": "Node.js 路径"
+        },
+        "description": {
+          "en": "Optional Node.js executable path. Desktop mode prefers WorkBuddy's bundled Node, then system Node. Standalone JavaScript entry points use system Node unless overridden here.",
+          "zh": "可指定 Node.js 可执行文件。桌面端依次查找自带的 Node 和系统 Node；独立 CLI 的 JavaScript 入口默认使用系统 Node。"
+        },
+        "pathKind": "file"
+      },
+      "proxyMode": {
+        "type": "enum",
+        "enum": [
+          "bypass-workbuddy",
+          "system",
+          "follow"
+        ],
+        "default": "bypass-workbuddy",
+        "group": {
+          "en": "Network",
+          "zh": "网络设置"
+        },
+        "title": {
+          "en": "Network proxy mode",
+          "zh": "网络代理模式"
+        },
+        "description": {
+          "en": "Choose how WorkBuddy CLI handles BaoCode's proxy. By default, WorkBuddy official domestic domains bypass the proxy while BYOK custom models and shell tools follow BaoCode's proxy.",
+          "zh": "选择 WorkBuddy CLI 如何处理 BaoCode 代理。默认仅对 WorkBuddy 官方国内域名直连，BYOK 自定义模型与命令行工具继续跟随 BaoCode 代理。"
+        },
+        "enumLabels": {
+          "bypass-workbuddy": {
+            "en": "WorkBuddy domestic direct · others follow BaoCode proxy (Recommended)",
+            "zh": "WorkBuddy 国内直连 · 其余跟随 BaoCode 代理（推荐）"
+          },
+          "system": {
+            "en": "Do not use BaoCode proxy (follow system / WorkBuddy)",
+            "zh": "不使用 BaoCode 代理（跟随系统 / WorkBuddy 设置）"
+          },
+          "follow": {
+            "en": "Follow BaoCode proxy (local connections bypass it)",
+            "zh": "跟随 BaoCode 代理（本机连接保持直连）"
+          }
+        }
+      },
+      "strictMcpConfig": {
+        "type": "boolean",
+        "group": {
+          "en": "Advanced",
+          "zh": "高级设置"
+        },
+        "title": {
+          "en": "Only expose BaoCode MCP servers",
+          "zh": "仅暴露 BaoCode 的 MCP 服务"
+        },
+        "description": {
+          "en": "Enabled by default to pass --strict-mcp-config so WorkBuddy's built-in desktop plugin MCPs (such as weixinpay/sheetagent) do not spawn extra processes during BaoCode sessions; disable if you want WorkBuddy's own MCP servers.",
+          "zh": "默认开启并透传 --strict-mcp-config，在 BaoCode 会话中屏蔽 WorkBuddy 桌面端自带插件 MCP（如微信支付/表格等，减少内存占用和冷启动耗时），仅使用 BaoCode 提供的 MCP；如需使用桌面端自带 MCP 可关闭此项。"
+        },
+        "default": true
+      },
+      "extraArgs": {
+        "type": "string",
+        "group": {
+          "en": "Advanced",
+          "zh": "高级设置"
+        },
+        "title": {
+          "en": "Extra CLI arguments",
+          "zh": "额外 CLI 参数"
+        },
+        "description": {
+          "en": "Additional CLI arguments. Overrides for accounts, settings sources and resumed sessions are blocked.",
+          "zh": "在 BaoCode 会话中传给 CLI 的额外参数，不允许覆盖账号、设置来源或会话恢复参数。"
+        }
+      }
+    }
+  }
+}
