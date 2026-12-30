@@ -191,7 +191,7 @@
 
 ### 图标说明
 
-`icon.svg` 为本仓库原创开源矢量图标，随本仓库采用 MIT 协议发布。
+`icon.svg` 源自 WorkBuddy 官方图标，仅用于标识 WorkBuddy 插件，版权与商标归腾讯 / WorkBuddy 原权利方所有，不包含在本项目 MIT 协议授权范围内。
 
 ### 开源协议
 
