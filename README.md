@@ -20,13 +20,13 @@
 1. 打开 BaoCode，点击侧边栏顶部 **插件**。
 2. 选择 **从 GitHub 安装**。
 3. 填入以下任一地址：
-   - 完整地址：`https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy`
-   - 简写地址：`github:YYYSDFSADFASDFA/baocode-plugin-workbuddy`
+   - 完整地址：`https://github.com/yangshuai-lxx/baocode-plugin-workbuddy`
+   - 简写地址：`github:yangshuai-lxx/baocode-plugin-workbuddy`
 4. 在授权确认弹窗中点击确认，等待安装完成。
 
 ### 方式二：对话内一键安装
 
-直接在 BaoCode 对话框中发送仓库地址 `https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy`（或简写 `github:YYYSDFSADFASDFA/baocode-plugin-workbuddy`），让助手帮你安装，并在弹出的确认弹窗中点击同意。
+直接在 BaoCode 对话框中发送仓库地址 `https://github.com/yangshuai-lxx/baocode-plugin-workbuddy`（或简写 `github:yangshuai-lxx/baocode-plugin-workbuddy`），让助手帮你安装，并在弹出的确认弹窗中点击同意。
 
 ### 方式三：本地目录安装
 

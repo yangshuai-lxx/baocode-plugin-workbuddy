@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy.git"
+    "url": "https://github.com/yangshuai-lxx/baocode-plugin-workbuddy.git"
   },
-  "homepage": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy#readme",
+  "homepage": "https://github.com/yangshuai-lxx/baocode-plugin-workbuddy#readme",
   "bugs": {
-    "url": "https://github.com/YYYSDFSADFASDFA/baocode-plugin-workbuddy/issues"
+    "url": "https://github.com/yangshuai-lxx/baocode-plugin-workbuddy/issues"
   },
   "main": "./src/index.ts",
   "exports": {
