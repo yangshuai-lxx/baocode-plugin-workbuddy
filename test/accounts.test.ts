@@ -389,4 +389,73 @@ describe("Isolated browser account lifecycle", () => {
     expect(existsSync(external)).toBe(true);
     expect(JSON.stringify([added, f.events, f.updates, readFileSync(f.index, "utf8")])).not.toMatch(/offline-auth|unrelated/);
   }, 15_000);
+
+  test("isolates domestic and international standalone CLI account stores and rejects legacy cross-edition OAuth tokens", async () => {
+    const f = fixture("cli");
+    // Domestic default writes accounts-cli.json with edition: "domestic".
+    const domesticId = await f.addKey("dom-key");
+    const domesticIndex = join(f.host.pluginDataDir, "accounts-cli.json");
+    const intlIndex = join(f.host.pluginDataDir, "accounts-cli-international.json");
+    expect(f.store.current()?.edition).toBe("domestic");
+    expect(JSON.parse(readFileSync(domesticIndex, "utf8")).accounts[0].edition).toBe("domestic");
+
+    // Switching to international uses a completely separate store.
+    f.host.config.cliEdition = "international";
+    const intlStore = accountsFor(f.ctx);
+    expect(intlStore.slots).toHaveLength(0);
+    expect(intlStore.current()).toBeNull();
+    expect(intlStore.select().accountId).toBeNull();
+    f.input.push("test-value-intl-key");
+    expect((await f.action("add-api-key", { label: "intl-key" })).ok).toBe(true);
+    const intlId = intlStore.current()!.id;
+    expect(intlId).not.toBe(domesticId);
+    expect(intlStore.current()?.edition).toBe("international");
+    expect(JSON.parse(readFileSync(intlIndex, "utf8")).accounts[0].edition).toBe("international");
+    expect(readdirSync(f.host.pluginDataDir).sort()).toEqual(["accounts-cli-international.json", "accounts-cli.json"]);
+
+    // Switching back to domestic sees only the domestic account.
+    f.host.config.cliEdition = "domestic";
+    expect(accountsFor(f.ctx).slots.map((s) => s.id)).toEqual([domesticId]);
+    expect(accountsFor(f.ctx).select().accountId).toBe(domesticId);
+
+    // Mismatched edition inside an index file fails closed.
+    resetAccounts();
+    const rawDomestic = readFileSync(domesticIndex, "utf8");
+    writeFileSync(domesticIndex, rawDomestic.replace('"edition":"domestic"', '"edition":"international"'));
+    expect(accountsFor(f.ctx).slots).toHaveLength(0);
+
+    // Legacy CLI index without `edition` rejects OAuth tokens pointing at the opposite edition.
+    resetAccounts();
+    f.host.config.cliEdition = "domestic";
+    f.host.env.WB_TEST_UID = "legacy-intl-uid";
+    writeFileSync(domesticIndex, JSON.stringify({
+      version: 1, accounts: [], activeAccountId: null, balanceStrategy: "manual", lastRoundRobin: null,
+    }));
+    expect((await f.action("sign-in", { label: "legacy" })).ok).toBe(true);
+    const legacySlot = accountsFor(f.ctx).current()!;
+    const { authFile } = profileFor(f.ctx, legacySlot);
+    const saved = JSON.parse(readFileSync(domesticIndex, "utf8"));
+    delete saved.accounts[0].edition;
+    writeFileSync(domesticIndex, JSON.stringify(saved));
+
+    // Auth domain pointing to international site is rejected under domestic.
+    writeFileSync(authFile, JSON.stringify({ account: { uid: "legacy-intl-uid" }, auth: { accessToken: "offline-auth", domain: "https://www.codebuddy.ai" } }));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+    expect(accountsFor(f.ctx).isSignedIn(legacySlot)).toBe(false);
+
+    // JWT iss pointing to international site is also rejected under domestic.
+    const intlClaims = Buffer.from(JSON.stringify({ iss: "https://www.codebuddy.ai" })).toString("base64url");
+    writeFileSync(authFile, JSON.stringify({ account: { uid: "legacy-intl-uid" }, auth: { accessToken: `mock.${intlClaims}.sig` } }));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+
+    // Legacy index under international rejects domestic copilot.tencent.com domain.
+    f.host.config.cliEdition = "international";
+    const legacyIntl = JSON.parse(JSON.stringify(saved));
+    writeFileSync(intlIndex, JSON.stringify(legacyIntl));
+    writeFileSync(authFile, JSON.stringify({ account: { uid: "legacy-intl-uid" }, auth: { accessToken: "offline-auth", domain: "https://copilot.tencent.com" } }));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+  });
 });

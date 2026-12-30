@@ -104,7 +104,7 @@ function requireAvailableAccount(ctx: KernelHostContext, source: Source, model?:
 }
 
 function catalogFor(ctx: KernelHostContext, { base, slot }: Source): Catalog {
-  const key = `${base.backend}:${slot?.id ?? "anonymous"}`;
+  const key = `${base.backend}:${base.backend === "cli" ? resolveCliEdition(ctx.config) : "desktop"}:${slot?.id ?? "anonymous"}`;
   const existing = catalogs.get(key);
   if (existing) return existing;
 
@@ -218,8 +218,10 @@ function reportAccountStatus(ctx: KernelHostContext, source = current(ctx)): voi
 function billingTargets(ctx: KernelHostContext): BillingTarget[] {
   const { base, store } = current(ctx);
   if (!base.backend) return [];
+  const edition = base.backend === "cli" ? resolveCliEdition(ctx.config) : undefined;
   return store.slots.filter(s => s.enabled && s.kind === "oauth" && store.isSignedIn(s)).map(slot => ({
     id: slot.id, label: slot.label, backend: slot.backend,
+    edition: slot.edition ?? (slot.backend === "cli" ? edition : undefined),
     authFile: profileFor(ctx, slot, base).authFile,
     modelNames: catalogFor(ctx, { base, slot, store }).models.filter(m => !m.isCustom).flatMap(m => [m.id, m.label]),
   }));

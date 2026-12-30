@@ -87,6 +87,37 @@ describe("isolated billing requests", () => {
     ]);
   });
 
+  test("enforces CLI edition fallback domain and rejects cross-edition credentials", async () => {
+    target.backend = "cli";
+    replies.push(credits(), credits(), credits());
+
+    // Domestic with no domain/iss falls back to www.codebuddy.cn.
+    signIn();
+    await fetchCredits(ctx, { ...target, edition: "domestic" });
+    // Domestic with copilot.tencent.com normalizes to www.codebuddy.cn and passes.
+    signIn({ domain: "https://copilot.tencent.com" });
+    await fetchCredits(ctx, { ...target, edition: "domestic" });
+    // International with no domain/iss falls back to www.codebuddy.ai.
+    signIn();
+    await fetchCredits(ctx, { ...target, edition: "international" });
+    expect(calls.map(c => new URL(c.url).hostname)).toEqual([
+      "www.codebuddy.cn", "www.codebuddy.cn", "www.codebuddy.ai",
+    ]);
+
+    // Cross-edition domain and JWT iss are rejected before fetch.
+    signIn({ domain: "https://www.codebuddy.ai" });
+    await failure(fetchCredits(ctx, { ...target, edition: "domestic" }), "invalid-host");
+    const intlClaims = Buffer.from(JSON.stringify({ iss: "https://www.codebuddy.ai" })).toString("base64url");
+    signIn({ accessToken: `mock.${intlClaims}.test` });
+    await failure(performCheckin(ctx, { ...target, edition: "domestic" }), "invalid-host");
+
+    signIn({ domain: "https://copilot.tencent.com" });
+    await failure(fetchCredits(ctx, { ...target, edition: "international" }), "invalid-host");
+    signIn({ domain: "https://www.codebuddy.cn" });
+    await failure(fetchCheckinStatus(ctx, { ...target, edition: "international" }), "invalid-host");
+    expect(calls).toHaveLength(3);
+  });
+
   test("refuses untrusted domains and redirects without following them", async () => {
     for (const domain of ["www.workbuddy.cn.evil.test", "www.codebuddy.cn:8443", "https://evil.test@www.codebuddy.cn",
       "http://www.codebuddy.cn", "www.codebuddy.ai/path", "staging.workbuddy.cn", "www.workbuddy.cn?query"]) {

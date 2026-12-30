@@ -8,8 +8,10 @@ import {
   authenticateWorkBuddyCli,
   logoutWorkBuddyCli,
   readAuthSummary,
+  resolveCliEdition,
   resolveWorkBuddyPaths,
   type WorkBuddyBackendKind,
+  type WorkBuddyCliEdition,
 } from "./runtime.ts";
 
 export interface AccountSlot {
@@ -18,6 +20,7 @@ export interface AccountSlot {
   label: string;
   enabled: boolean;
   backend: WorkBuddyBackendKind;
+  edition?: WorkBuddyCliEdition;
 }
 
 interface AccountHooks {
@@ -115,18 +118,53 @@ function readIndex(file: string): string | null {
   return readFileSync(file, "utf8");
 }
 
-function parseIndex(raw: string, backend: WorkBuddyBackendKind): AccountIndex {
+function readAuthHost(authFile: string): string | null {
+  try {
+    const stat = lstatSync(authFile);
+    if (!stat.isFile() || stat.nlink !== 1 || lstatSync(`${authFile}.logged-out`, { throwIfNoEntry: false })) return null;
+    const session = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, unknown>;
+    const auth = session?.auth && typeof session.auth === "object" && !Array.isArray(session.auth)
+      ? (session.auth as Record<string, unknown>)
+      : {};
+    let raw: unknown = auth.domain;
+    if (!raw && typeof auth.accessToken === "string") {
+      const parts = auth.accessToken.split(".");
+      if (parts.length === 3) {
+        try {
+          const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+          raw = claims?.iss;
+        } catch {
+          // Ignore malformed JWT payloads.
+        }
+      }
+    }
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const host = raw.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
+    if (host === "copilot.tencent.com" || host === "www.codebuddy.cn") return "www.codebuddy.cn";
+    if (host === "www.codebuddy.ai") return "www.codebuddy.ai";
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseIndex(raw: string, backend: WorkBuddyBackendKind, expectedEdition?: WorkBuddyCliEdition): AccountIndex {
   const state = JSON.parse(raw) as AccountIndex;
   if (state.version !== 1 || !Array.isArray(state.accounts) || !validStrategy(state.balanceStrategy)) {
     throw new AccountError(unreadable);
   }
   const ids = new Set<string>();
-  const accounts = state.accounts.map(({ id, kind, label, enabled, backend: source, identity }) => {
+  const accounts = state.accounts.map(({ id, kind, label, enabled, backend: source, edition, identity }) => {
     if (typeof id !== "string" || !accountIdPattern.test(id) || ids.has(id) || source !== backend ||
       (kind !== "oauth" && kind !== "apiKey") || typeof enabled !== "boolean" ||
+      (edition !== undefined && (backend !== "cli" || (edition !== "domestic" && edition !== "international") || edition !== expectedEdition)) ||
       (kind === "oauth" && (typeof identity !== "string" || !/^[0-9a-f]{64}$/.test(identity)))) throw new AccountError(unreadable);
     ids.add(id);
-    return { id, kind, label: labelFor(label), enabled, backend, ...(kind === "oauth" && { identity }) };
+    return {
+      id, kind, label: labelFor(label), enabled, backend,
+      ...(edition !== undefined && { edition }),
+      ...(kind === "oauth" && { identity }),
+    };
   });
   const { activeAccountId, lastRoundRobin, balanceStrategy } = state;
   if (activeAccountId !== null && !ids.has(activeAccountId)) throw new AccountError(unreadable);
@@ -144,11 +182,14 @@ class AccountStore {
   removing?: string;
   detailsExpanded = false;
 
-  constructor(private readonly ctx: KernelHostContext, readonly backend: WorkBuddyBackendKind, file?: string) {
+  readonly edition?: WorkBuddyCliEdition;
+
+  constructor(private readonly ctx: KernelHostContext, readonly backend: WorkBuddyBackendKind, file?: string, edition?: WorkBuddyCliEdition) {
+    this.edition = backend === "cli" ? (edition ?? "domestic") : undefined;
     if (!file) return;
     try {
       this.raw = readIndex(file);
-      if (this.raw !== null) this.index = parseIndex(this.raw, backend);
+      if (this.raw !== null) this.index = parseIndex(this.raw, backend, this.edition);
       this.file = file;
     } catch {
       // A damaged or redirected index must never be replaced with an empty one.
@@ -201,8 +242,19 @@ class AccountStore {
   isSignedIn(slot: AccountSlot): boolean {
     if (slot.backend !== this.backend || slot.id === this.removing) return false;
     if (slot.kind === "apiKey") return typeof this.ctx.getSecret === "function" && !this.missingKeys.has(slot.id);
+    const stored = this.index.accounts.find((s) => s.id === slot.id);
     const uid = this.oauthInfo(slot)?.uid;
-    return !!uid && this.index.accounts.find((s) => s.id === slot.id)?.identity === identity(slot.id, uid);
+    if (!uid || stored?.identity !== identity(slot.id, uid)) return false;
+    if (this.backend === "cli" && !stored?.edition) {
+      try {
+        const authHost = readAuthHost(profileFiles(this.ctx, slot).authFile);
+        if (this.edition === "domestic" && authHost === "www.codebuddy.ai") return false;
+        if (this.edition === "international" && authHost === "www.codebuddy.cn") return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   async checkKey(ctx: KernelHostContext, slot: AccountSlot): Promise<void> {
@@ -353,12 +405,14 @@ const stores = new Map<string, AccountStore>();
 
 export function accountsFor(ctx: KernelHostContext, backend?: WorkBuddyBackendKind): AccountStore {
   const source = backend ?? resolveWorkBuddyPaths(ctx).backend ?? (ctx.config.runtimeMode === "cli" ? "cli" : "desktop");
+  const edition = source === "cli" ? resolveCliEdition(ctx.config) : undefined;
   const root = ctx.pluginDataDir && isAbsolute(ctx.pluginDataDir) && resolve(ctx.pluginDataDir);
-  if (!root || dirname(root) === root) return new AccountStore(ctx, source);
-  const file = join(root, `accounts-${source}.json`);
+  if (!root || dirname(root) === root) return new AccountStore(ctx, source, undefined, edition);
+  const name = source === "cli" && edition === "international" ? "accounts-cli-international.json" : `accounts-${source}.json`;
+  const file = join(root, name);
   let store = stores.get(file);
   if (!store) {
-    store = new AccountStore(ctx, source, file);
+    store = new AccountStore(ctx, source, file, edition);
     stores.set(file, store);
   }
   return store;
@@ -439,7 +493,7 @@ async function addAccount(
   }
   if (kind !== "oauth" && kind !== "apiKey") throw new AccountError(text("Choose a sign-in method.", "请选择登录方式。"));
   const slot: AccountSlot = {
-    id: randomUUID(), backend: store.backend, kind, enabled: true,
+    id: randomUUID(), backend: store.backend, ...(store.backend === "cli" && { edition: store.edition }), kind, enabled: true,
     label: labelFor(label, `${kind === "apiKey" ? "API Key" : "WorkBuddy"} ${store.slots.length + 1}`),
   };
   if (kind === "apiKey") return addKey(ctx, store, slot, signal);

@@ -40,10 +40,12 @@ import {
   buildWorkBuddyEnv,
   hasResolvedCli,
   readCustomModels,
+  resolveCliEdition,
   resolveCliSpawn,
   resolvePreferredDefaultModel,
   resolveStrictMcpConfig,
   resolveWorkBuddyPaths,
+  type WorkBuddyBackendKind,
   type WorkBuddyModelInfo,
   type WorkBuddyPaths,
 } from "./runtime.ts";
@@ -567,6 +569,7 @@ export class WorkBuddySession implements KernelSession {
   private childAppliedMode: string | null = null;
   private childStartedWithEffort: string | null = null;
   private childStartedWithRuntimeSig: string | null = null;
+  private childStartedBackend: WorkBuddyBackendKind | null = null;
   private childStartedWithResume = false;
   private lastSpawnUsedResume = false;
   private childHasTurn = false;
@@ -1503,7 +1506,7 @@ export class WorkBuddySession implements KernelSession {
 
   private needsChildRestart(): boolean {
     if (!this.child) return false;
-    const currentSig = buildRuntimeConfigSignature(this.ctx.host);
+    const currentSig = buildRuntimeConfigSignature(this.ctx.host, this.childStartedBackend);
     const desiredModel = this.resolveDesiredModel();
     return (
       this.childAppliedModel !== desiredModel ||
@@ -1566,21 +1569,24 @@ export class WorkBuddySession implements KernelSession {
 
     // A keychain lookup can outlive a cancel, an account change or a settings
     // update. Compare the original host, never its private launch environment.
-    let runtimeSig = buildRuntimeConfigSignature(this.ctx.host);
+    let runtimeSig: string;
     let host = this.ctx.host;
     let paths: WorkBuddyPaths;
     if (this.opts.prepareLaunch) {
       for (;;) {
         const authGen = this.authGeneration;
+        const startSig = buildRuntimeConfigSignature(this.ctx.host);
         ({ host, paths } = await this.opts.prepareLaunch());
         if (this.closed || gen !== this.childGen) throw new Error("WorkBuddy session closed");
-        const currentSig = buildRuntimeConfigSignature(this.ctx.host);
-        if (authGen === this.authGeneration && runtimeSig === currentSig) break;
-        runtimeSig = currentSig;
+        const endSig = buildRuntimeConfigSignature(this.ctx.host);
+        runtimeSig = buildRuntimeConfigSignature(this.ctx.host, paths.backend);
+        if (authGen === this.authGeneration && startSig === endSig) break;
       }
       // A remote ID from another profile (including legacy shared logins)
       // must never be sent to this CLI. BaoCode's handoff text stays intact.
-      const profile = createHash("sha256").update(`${paths.backend}:${paths.configDir}`).digest("hex");
+      const profile = createHash("sha256")
+        .update(`${paths.backend}:${paths.backend === "cli" ? resolveCliEdition(host.config) : "desktop"}:${paths.configDir}`)
+        .digest("hex");
       if (this.remoteSessionId && this.remoteProfile !== profile) {
         this.remoteSessionId = null;
         this.contextUsed = 0;
@@ -1590,6 +1596,7 @@ export class WorkBuddySession implements KernelSession {
       this.remoteProfile = profile;
     } else {
       paths = resolveWorkBuddyPaths(host);
+      runtimeSig = buildRuntimeConfigSignature(this.ctx.host, paths.backend);
     }
     if (!hasResolvedCli(paths)) {
       throw new Error(CLI_NOT_FOUND_MESSAGE);
@@ -1728,6 +1735,7 @@ export class WorkBuddySession implements KernelSession {
     this.childAppliedMode = spawnMode;
     this.childStartedWithEffort = spawnEffort;
     this.childStartedWithRuntimeSig = runtimeSig;
+    this.childStartedBackend = paths.backend;
     this.childStartedWithResume = usedResume;
     this.childHasTurn = false;
     this.emittedInit = false;
@@ -1770,6 +1778,7 @@ export class WorkBuddySession implements KernelSession {
         this.childAppliedMode = null;
         this.childStartedWithEffort = null;
         this.childStartedWithRuntimeSig = null;
+        this.childStartedBackend = null;
       }
     };
 
@@ -1964,6 +1973,7 @@ export class WorkBuddySession implements KernelSession {
     this.childAppliedMode = null;
     this.childStartedWithEffort = null;
     this.childStartedWithRuntimeSig = null;
+    this.childStartedBackend = null;
     this.prevModelUsageTotals = null;
     this.prevModelUsageByModel = null;
     this.pendingEditPaths.clear();

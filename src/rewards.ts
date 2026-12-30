@@ -76,7 +76,7 @@ function summarize(results: Result[]): PluginActionResult {
 }
 
 function keyOf(target: BillingTarget): string {
-  return JSON.stringify([target.backend, target.id, target.authFile]);
+  return JSON.stringify([target.backend, target.edition ?? null, target.id, target.authFile]);
 }
 
 function blocked(state: Daily | undefined, now: number) {

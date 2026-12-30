@@ -706,10 +706,19 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{APP
     const desktopEnv = buildWorkBuddyEnv({ env: {}, config: { cliEdition: "domestic" } }, desktopPaths);
     expect(desktopEnv.CODEBUDDY_INTERNET_ENVIRONMENT).toBeUndefined();
 
-    const sig = (cliEdition?: string) => buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "cli", cliEdition } });
+    const sig = (cliEdition?: string, backend?: "desktop" | "cli" | null) =>
+      buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "cli", cliEdition } }, backend);
     expect(sig("domestic")).not.toBe(sig("international"));
     expect(sig(undefined)).toBe(sig("domestic"));
     expect(sig("invalid")).toBe(sig("domestic"));
+
+    // Desktop signatures ignore cliEdition (both explicit desktop runtimeMode and resolved desktop backend).
+    expect(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "desktop", cliEdition: "domestic" } }))
+      .toBe(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "desktop", cliEdition: "international" } }));
+    expect(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "auto", cliEdition: "domestic" } }, "desktop"))
+      .toBe(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "auto", cliEdition: "international" } }, "desktop"));
+    expect(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "auto", cliEdition: "domestic" } }, "cli"))
+      .not.toBe(buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "auto", cliEdition: "international" } }, "cli"));
   });
 
   test("keeps proxy credentials out of descriptions and config signatures but tracks their changes", () => {
@@ -2262,6 +2271,49 @@ describe("WorkBuddySession stream-json state machine", () => {
     else expect(replacement.args).toContain(change === "set_model" ? "next-model" : "acceptEdits");
     cli.deliver(next.pid, [resultFrame("new settings applied")]);
     expect((await resultAt(cli.stream, 1)).result).toBe("new settings applied");
+  });
+
+  test("keeps an idle auto-mode desktop child alive when cliEdition changes, but restarts CLI without reusing --resume", async () => {
+    const desktop = stubCli("auto", "desktop");
+    const desktopSession = desktop.openSession();
+    desktopSession.rawMessage(userFrame("desk-1"));
+    const d1 = await desktop.incoming(promptIs("desk-1"));
+    desktop.deliver(d1.pid, [resultFrame("desk done")]);
+    await resultAt(desktop.stream, 0);
+
+    desktop.host.config.cliEdition = "international";
+    desktopSession.refreshRuntimeConfig();
+    desktopSession.rawMessage(userFrame("desk-2"));
+    const d2 = await desktop.incoming(promptIs("desk-2"));
+    expect(d2.pid).toBe(d1.pid);
+    expect(desktop.launches()).toHaveLength(1);
+    desktop.deliver(d2.pid, [resultFrame("desk reused")]);
+    await resultAt(desktop.stream, 1);
+
+    const cli = stubCli("auto", "cli");
+    const cliSession = new WorkBuddySession(cli.sessionContext(), {
+      prepareLaunch: async () => ({ host: cli.hostContext, paths: resolveWorkBuddyPaths(cli.hostContext) }),
+      getCachedCommands: () => [],
+      getCachedModels: () => [{ id: "hy3", label: "Hy3", isCustom: false, supportedEfforts: [], contextWindow: 192_000 }],
+      getDefaultModel: () => "hy3",
+    });
+    testSessions.add(cliSession);
+    cliSession.rawMessage(userFrame("cli-dom"));
+    const c1 = await cli.incoming(promptIs("cli-dom"));
+    cli.deliver(c1.pid, [resultFrame("dom done", { session_id: "remote-dom-123" })]);
+    await resultAt(cli.stream, 0);
+
+    cli.host.config.cliEdition = "international";
+    cliSession.refreshRuntimeConfig();
+    await waitForExit(c1.pid);
+    cliSession.rawMessage(userFrame("cli-intl"));
+    const c2 = await cli.incoming(promptIs("cli-intl"));
+    expect(c2.pid).not.toBe(c1.pid);
+    const intlLaunch = cli.launches()[1]!;
+    expect(intlLaunch.args).not.toContain("--resume");
+    expect(intlLaunch.args).not.toContain("remote-dom-123");
+    cli.deliver(c2.pid, [resultFrame("intl done")]);
+    await resultAt(cli.stream, 1);
   });
 
   test("streams per-model usage deltas and preserves a sanitized error result with zero extra tokens", async () => {

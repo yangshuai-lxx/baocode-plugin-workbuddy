@@ -1499,8 +1499,11 @@ export function buildRuntimeConfigSignature(
     config?: Record<string, unknown>;
     proxyEnv?: Record<string, string | undefined>;
   },
+  backend?: WorkBuddyBackendKind | null,
 ): string {
   const cfg = ctx.config ?? {};
+  const runtimeMode = resolveRuntimeMode(cfg);
+  const effectiveBackend = backend ?? (runtimeMode === "desktop" ? "desktop" : runtimeMode === "cli" ? "cli" : null);
   const extraArgsRaw = cfg.extraArgs;
   const extraArgs =
     typeof extraArgsRaw === "string"
@@ -1510,8 +1513,8 @@ export function buildRuntimeConfigSignature(
         : "";
   return JSON.stringify({
     network: buildNetworkConfigSignature(ctx),
-    runtimeMode: resolveRuntimeMode(cfg),
-    cliEdition: resolveCliEdition(cfg),
+    runtimeMode,
+    cliEdition: effectiveBackend === "desktop" ? null : resolveCliEdition(cfg),
     cliPath: asString(cfg.cliPath) ?? "",
     appPath: asString(cfg.appPath) ?? "",
     configDir: asString(cfg.configDir) ?? "",

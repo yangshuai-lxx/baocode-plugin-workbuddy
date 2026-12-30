@@ -1,11 +1,17 @@
 import { lstatSync, readFileSync } from "node:fs";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
-import { buildLaunchBaseEnv, resolveProxyMode, type WorkBuddyBackendKind } from "./runtime.ts";
+import {
+  buildLaunchBaseEnv,
+  resolveProxyMode,
+  type WorkBuddyBackendKind,
+  type WorkBuddyCliEdition,
+} from "./runtime.ts";
 
 export interface BillingTarget {
   id: string;
   label: string;
   backend: WorkBuddyBackendKind;
+  edition?: WorkBuddyCliEdition;
   authFile: string;
   modelNames?: readonly string[];
 }
@@ -110,10 +116,18 @@ function credentials(ctx: KernelHostContext, target: BillingTarget) {
   const raw = auth.domain || claims.iss;
   let host = text(raw).toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
   if (!raw || host === "copilot.tencent.com") {
-    host = backend === "desktop" ? "www.workbuddy.cn" : raw ? "www.codebuddy.cn" : "www.codebuddy.ai";
+    host = backend === "desktop"
+      ? "www.workbuddy.cn"
+      : raw || target.edition === "domestic"
+        ? "www.codebuddy.cn"
+        : "www.codebuddy.ai";
   }
   if (!["www.workbuddy.cn", "www.codebuddy.cn", "www.codebuddy.ai"].includes(host)) {
     throw new BillingError(ctx, "invalid-host");
+  }
+  if (backend === "cli" && target.edition) {
+    const expected = target.edition === "domestic" ? "www.codebuddy.cn" : "www.codebuddy.ai";
+    if (host !== expected) throw new BillingError(ctx, "invalid-host");
   }
   return { host, uid, tenant, token };
 }
