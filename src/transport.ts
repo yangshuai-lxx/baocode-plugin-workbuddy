@@ -1585,7 +1585,9 @@ export class WorkBuddySession implements KernelSession {
       // A remote ID from another profile (including legacy shared logins)
       // must never be sent to this CLI. BaoCode's handoff text stays intact.
       const profile = createHash("sha256")
-        .update(`${paths.backend}:${paths.backend === "cli" ? resolveCliEdition(host.config) : "desktop"}:${paths.configDir}`)
+        .update(paths.backend === "cli"
+          ? `${paths.backend}:${resolveCliEdition(host.config)}:${paths.configDir}`
+          : `${paths.backend}:${paths.configDir}`)
         .digest("hex");
       if (this.remoteSessionId && this.remoteProfile !== profile) {
         this.remoteSessionId = null;

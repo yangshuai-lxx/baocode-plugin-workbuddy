@@ -37,7 +37,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   if (request.subtype === 'get_auth_methods') response = { authMethods: [{ id: 'mock' }] };
   if (request.subtype === 'authenticate') {
     const uid = env.WB_TEST_UID;
-    if (uid !== 'missing') fs.writeFileSync(file, JSON.stringify({account: {uid}, auth: {accessToken: 'offline-auth'}}));
+    const extraAuth = env.WB_TEST_AUTH ? JSON.parse(env.WB_TEST_AUTH) : {};
+    if (uid !== 'missing') fs.writeFileSync(file, JSON.stringify({account: {uid}, auth: {accessToken: 'offline-auth', ...extraAuth}}));
     response = { success: uid !== 'failed', userinfo: {userNickname: 'Example', token: 'offline-auth'} };
   }
   if (request.subtype === 'logout') {
@@ -457,5 +458,85 @@ describe("Isolated browser account lifecycle", () => {
     writeFileSync(authFile, JSON.stringify({ account: { uid: "legacy-intl-uid" }, auth: { accessToken: "offline-auth", domain: "https://copilot.tencent.com" } }));
     resetAccounts();
     expect(accountsFor(f.ctx).current()).toBeNull();
+  });
+
+  test("rejects legacy editionless CLI accounts without explicit provenance, handles same-UID renewal safely, and blocks wrong-edition/conflicting auth", async () => {
+    const f = fixture("cli");
+    const domesticIndex = join(f.host.pluginDataDir, "accounts-cli.json");
+
+    // Seed a legacy editionless API key and verify it fails closed (signedOut).
+    const keyId = await f.addKey("legacy-key");
+    const rawWithKey = JSON.parse(readFileSync(domesticIndex, "utf8"));
+    delete rawWithKey.accounts[0].edition;
+    writeFileSync(domesticIndex, JSON.stringify(rawWithKey));
+    resetAccounts();
+    const keyStore = accountsFor(f.ctx);
+    expect(keyStore.current()).toBeNull();
+    expect(keyStore.select().accountId).toBeNull();
+    expect(keyStore.isSignedIn(keyStore.slots[0]!)).toBe(false);
+    expect(keyStore.snapshot().accounts[0]?.status).toBe("signedOut");
+
+    // Seed a legacy editionless OAuth account with no domain or iss -> rejected until proven or renewed.
+    f.host.env.WB_TEST_UID = "legacy-no-domain";
+    expect((await f.action("sign-in", { label: "legacy-oauth" })).ok).toBe(true);
+    const oauthSlot = accountsFor(f.ctx).current()!;
+    const oauthAuth = profileFor(f.ctx, oauthSlot).authFile;
+    const savedOauth = JSON.parse(readFileSync(domesticIndex, "utf8"));
+    delete savedOauth.accounts.find((a: { id: string }) => a.id === oauthSlot.id).edition;
+    writeFileSync(domesticIndex, JSON.stringify(savedOauth));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+    expect(accountsFor(f.ctx).isSignedIn(oauthSlot)).toBe(false);
+
+    // Same legacy OAuth account WITH explicit copilot.tencent.com passes under domestic.
+    writeFileSync(oauthAuth, JSON.stringify({ account: { uid: "legacy-no-domain" }, auth: { accessToken: "offline-auth", domain: "https://copilot.tencent.com" } }));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()?.id).toBe(oauthSlot.id);
+
+    // Revert auth to no domain and re-authenticate the same UID -> renew upgrades edition to "domestic".
+    writeFileSync(oauthAuth, JSON.stringify({ account: { uid: "legacy-no-domain" }, auth: { accessToken: "offline-auth" } }));
+    resetAccounts();
+    expect(accountsFor(f.ctx).current()).toBeNull();
+    f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "https://www.codebuddy.cn" });
+    expect((await f.action("sign-in", { label: "legacy-oauth" })).ok).toBe(true);
+    const renewedSlot = accountsFor(f.ctx).current()!;
+    expect(renewedSlot.id).toBe(oauthSlot.id);
+    expect(renewedSlot.edition).toBe("domestic");
+    expect(JSON.parse(readFileSync(domesticIndex, "utf8")).accounts.find((a: { id: string }) => a.id === oauthSlot.id).edition).toBe("domestic");
+
+    // Legacy editionless account explicitly belonging to international must NOT be overwritten by same-UID domestic sign-in.
+    const rawAfterRenew = JSON.parse(readFileSync(domesticIndex, "utf8"));
+    delete rawAfterRenew.accounts.find((a: { id: string }) => a.id === oauthSlot.id).edition;
+    writeFileSync(domesticIndex, JSON.stringify(rawAfterRenew));
+    const intlAuthPayload = JSON.stringify({ account: { uid: "legacy-no-domain" }, auth: { accessToken: "intl-only-token", domain: "https://www.codebuddy.ai" } });
+    writeFileSync(oauthAuth, intlAuthPayload);
+    resetAccounts();
+    f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "https://www.codebuddy.cn" });
+    expect((await f.action("sign-in", { label: "fresh-dom" })).ok).toBe(true);
+    const freshDomSlot = accountsFor(f.ctx).current()!;
+    expect(freshDomSlot.id).not.toBe(oauthSlot.id);
+    expect(freshDomSlot.edition).toBe("domestic");
+    expect(readFileSync(oauthAuth, "utf8")).toBe(intlAuthPayload);
+
+    // New account (with edition: "domestic") whose auth file switches to international or has conflicting domain/iss fails isSignedIn.
+    const freshDomAuth = profileFor(f.ctx, freshDomSlot).authFile;
+    writeFileSync(freshDomAuth, JSON.stringify({ account: { uid: "legacy-no-domain" }, auth: { accessToken: "offline-auth", domain: "https://www.codebuddy.ai" } }));
+    expect(accountsFor(f.ctx).isSignedIn(freshDomSlot)).toBe(false);
+    const intlClaims = Buffer.from(JSON.stringify({ iss: "https://www.codebuddy.ai" })).toString("base64url");
+    writeFileSync(freshDomAuth, JSON.stringify({ account: { uid: "legacy-no-domain" }, auth: { accessToken: `mock.${intlClaims}.sig`, domain: "https://www.codebuddy.cn" } }));
+    expect(accountsFor(f.ctx).isSignedIn(freshDomSlot)).toBe(false);
+
+    // addAccount rejects wrong-edition and conflicting domain/iss without persisting a slot.
+    const countBefore = accountsFor(f.ctx).slots.length;
+    f.host.env.WB_TEST_UID = "bad-intl-uid";
+    f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "https://www.codebuddy.ai" });
+    expect((await f.action("sign-in", { label: "should-fail-intl" })).ok).toBe(false);
+    expect(accountsFor(f.ctx).slots).toHaveLength(countBefore);
+
+    f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "https://www.codebuddy.cn", accessToken: `mock.${intlClaims}.sig` });
+    expect((await f.action("sign-in", { label: "should-fail-conflict" })).ok).toBe(false);
+    expect(accountsFor(f.ctx).slots).toHaveLength(countBefore);
+    delete f.host.env.WB_TEST_AUTH;
+    expect(keyId).toBeTruthy();
   });
 });

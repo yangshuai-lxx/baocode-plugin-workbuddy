@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import {
   buildLaunchBaseEnv,
+  resolveAuthBillingHost,
   resolveProxyMode,
   type WorkBuddyBackendKind,
   type WorkBuddyCliEdition,
@@ -113,23 +114,11 @@ function credentials(ctx: KernelHostContext, target: BillingTarget) {
   }
 
   // Auth file and JWT metadata are untrusted hints, never arbitrary request URLs.
-  const raw = auth.domain || claims.iss;
-  let host = text(raw).toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
-  if (!raw || host === "copilot.tencent.com") {
-    host = backend === "desktop"
-      ? "www.workbuddy.cn"
-      : raw || target.edition === "domestic"
-        ? "www.codebuddy.cn"
-        : "www.codebuddy.ai";
-  }
-  if (!["www.workbuddy.cn", "www.codebuddy.cn", "www.codebuddy.ai"].includes(host)) {
+  const resolved = resolveAuthBillingHost(auth, backend, target.edition);
+  if (!resolved.ok) {
     throw new BillingError(ctx, "invalid-host");
   }
-  if (backend === "cli" && target.edition) {
-    const expected = target.edition === "domestic" ? "www.codebuddy.cn" : "www.codebuddy.ai";
-    if (host !== expected) throw new BillingError(ctx, "invalid-host");
-  }
-  return { host, uid, tenant, token };
+  return { host: resolved.host, uid, tenant, token };
 }
 
 function billingProxy(ctx: KernelHostContext, host: string): string {

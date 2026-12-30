@@ -33,6 +33,69 @@ export type WorkBuddyProxyMode = "bypass-workbuddy" | "system" | "follow";
 export type WorkBuddyRuntimeMode = "auto" | "desktop" | "cli";
 export type WorkBuddyCliEdition = "domestic" | "international";
 export type WorkBuddyBackendKind = "desktop" | "cli";
+export type WorkBuddyBillingHost = "www.workbuddy.cn" | "www.codebuddy.cn" | "www.codebuddy.ai";
+export type AuthHostResolution =
+  | { ok: true; host: WorkBuddyBillingHost; explicit: boolean }
+  | { ok: false };
+
+const ALLOWED_BILLING_HOSTS: ReadonlySet<string> = new Set([
+  "www.workbuddy.cn",
+  "www.codebuddy.cn",
+  "www.codebuddy.ai",
+]);
+
+function normalizeBillingHostCandidate(raw: string, backend: WorkBuddyBackendKind): string | null {
+  const host = raw.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
+  if (!host) return null;
+  if (host === "copilot.tencent.com") {
+    return backend === "desktop" ? "www.workbuddy.cn" : "www.codebuddy.cn";
+  }
+  return host;
+}
+
+function readJwtIssuer(token: unknown): string | null {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const claims = asRecord(JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")));
+    return asString(claims.iss);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveAuthBillingHost(
+  auth: Record<string, unknown>,
+  backend: WorkBuddyBackendKind,
+  edition?: WorkBuddyCliEdition,
+): AuthHostResolution {
+  const domainRaw = asString(auth.domain);
+  const issRaw = readJwtIssuer(auth.accessToken);
+  const domainHost = domainRaw ? normalizeBillingHostCandidate(domainRaw, backend) : null;
+  const issHost = issRaw ? normalizeBillingHostCandidate(issRaw, backend) : null;
+
+  if (domainHost !== null && !ALLOWED_BILLING_HOSTS.has(domainHost)) return { ok: false };
+  if (issHost !== null && !ALLOWED_BILLING_HOSTS.has(issHost)) return { ok: false };
+  if (domainHost !== null && issHost !== null && domainHost !== issHost) return { ok: false };
+
+  const explicitHost = (domainHost ?? issHost) as WorkBuddyBillingHost | null;
+  if (explicitHost !== null) {
+    if (backend === "cli" && edition) {
+      const expected: WorkBuddyBillingHost = edition === "domestic" ? "www.codebuddy.cn" : "www.codebuddy.ai";
+      if (explicitHost !== expected) return { ok: false };
+    }
+    return { ok: true, host: explicitHost, explicit: true };
+  }
+
+  const host: WorkBuddyBillingHost =
+    backend === "desktop"
+      ? "www.workbuddy.cn"
+      : edition === "domestic"
+        ? "www.codebuddy.cn"
+        : "www.codebuddy.ai";
+  return { ok: true, host, explicit: false };
+}
 
 export const WORKBUDDY_BYPASS_DOMAINS: readonly string[] = [
   "localhost",

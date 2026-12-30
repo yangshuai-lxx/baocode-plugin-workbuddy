@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { findExecutable, type KernelHostContext, type KernelSessionContext, type ModelListResult, type PluginStatusPanel } from "@baocode/kernel-sdk";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -2314,6 +2315,69 @@ describe("WorkBuddySession stream-json state machine", () => {
     expect(intlLaunch.args).not.toContain("remote-dom-123");
     cli.deliver(c2.pid, [resultFrame("intl done")]);
     await resultAt(cli.stream, 1);
+  });
+
+  test.each([undefined, "desktop"] as const)("preserves legacy desktop --resume profile hash when runtimeMode is %s", async (runtimeMode) => {
+    const desktop = stubCli("auto", "desktop");
+    if (runtimeMode) desktop.host.config.runtimeMode = runtimeMode;
+    const paths = resolveWorkBuddyPaths(desktop.hostContext);
+    const legacyProfile = createHash("sha256").update(`desktop:${paths.configDir}`).digest("hex");
+    desktop.host.readStoreChain = async () => ({
+      chain: [userFrame("old-msg")],
+      extras: [{
+        type: "kernel-session",
+        kernelId: "workbuddy",
+        remoteSessionId: "legacy-desktop-remote",
+        profile: legacyProfile,
+        contextUsed: 0,
+      }],
+    });
+    const session = new WorkBuddySession(desktop.sessionContext(), {
+      prepareLaunch: async () => ({ host: desktop.hostContext, paths }),
+      getCachedCommands: () => [],
+      getCachedModels: () => [{ id: "hy3", label: "Hy3", isCustom: false, supportedEfforts: [], contextWindow: 192_000 }],
+      getDefaultModel: () => "hy3",
+    });
+    testSessions.add(session);
+    session.rawMessage(userFrame("follow-up"));
+    const req = await desktop.incoming(promptIs("follow-up"));
+    const launch = desktop.launches()[0]!;
+    const resumeIdx = launch.args.indexOf("--resume");
+    expect(resumeIdx).toBeGreaterThan(-1);
+    expect(launch.args[resumeIdx + 1]).toBe("legacy-desktop-remote");
+    desktop.deliver(req.pid, [resultFrame("resumed ok")]);
+    await resultAt(desktop.stream, 0);
+  });
+
+  test("excludes legacy editionless CLI OAuth accounts without explicit provenance from getQuota requests", async () => {
+    const cli = stubCli("auto", "cli");
+    const ctx = cli.hostContext;
+    const fetched: string[] = [];
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      fetched.push(String(input));
+      return Response.json({ code: 0, data: { Response: { Data: { Accounts: [] } } } });
+    });
+    try {
+      await workbuddyKernel.initialize!(ctx);
+      const pending = cli.action("sign-in");
+      const auth = await beginLogin(cli);
+      await finishLogin(cli, auth);
+      expect((await pending).ok).toBe(true);
+
+      const indexFile = join(cli.pluginDataDir, "accounts-cli.json");
+      const saved = JSON.parse(readFileSync(indexFile, "utf8"));
+      delete saved.accounts[0].edition;
+      writeFileSync(indexFile, JSON.stringify(saved));
+
+      await workbuddyKernel.shutdown!();
+      await workbuddyKernel.initialize!(ctx);
+      const quota = await workbuddyKernel.getQuota!(ctx, { refresh: true });
+      expect(quota.account).toBeNull();
+      expect(quota.groups).toEqual([]);
+      expect(fetched).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   test("streams per-model usage deltas and preserves a sanitized error result with zero extra tokens", async () => {

@@ -8,6 +8,7 @@ import {
   authenticateWorkBuddyCli,
   logoutWorkBuddyCli,
   readAuthSummary,
+  resolveAuthBillingHost,
   resolveCliEdition,
   resolveWorkBuddyPaths,
   type WorkBuddyBackendKind,
@@ -118,31 +119,14 @@ function readIndex(file: string): string | null {
   return readFileSync(file, "utf8");
 }
 
-function readAuthHost(authFile: string): string | null {
+function readAuthObject(authFile: string): Record<string, unknown> | null {
   try {
     const stat = lstatSync(authFile);
     if (!stat.isFile() || stat.nlink !== 1 || lstatSync(`${authFile}.logged-out`, { throwIfNoEntry: false })) return null;
     const session = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, unknown>;
-    const auth = session?.auth && typeof session.auth === "object" && !Array.isArray(session.auth)
+    return session?.auth && typeof session.auth === "object" && !Array.isArray(session.auth)
       ? (session.auth as Record<string, unknown>)
-      : {};
-    let raw: unknown = auth.domain;
-    if (!raw && typeof auth.accessToken === "string") {
-      const parts = auth.accessToken.split(".");
-      if (parts.length === 3) {
-        try {
-          const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-          raw = claims?.iss;
-        } catch {
-          // Ignore malformed JWT payloads.
-        }
-      }
-    }
-    if (typeof raw !== "string" || !raw.trim()) return null;
-    const host = raw.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
-    if (host === "copilot.tencent.com" || host === "www.codebuddy.cn") return "www.codebuddy.cn";
-    if (host === "www.codebuddy.ai") return "www.codebuddy.ai";
-    return host || null;
+      : null;
   } catch {
     return null;
   }
@@ -241,15 +225,20 @@ class AccountStore {
 
   isSignedIn(slot: AccountSlot): boolean {
     if (slot.backend !== this.backend || slot.id === this.removing) return false;
-    if (slot.kind === "apiKey") return typeof this.ctx.getSecret === "function" && !this.missingKeys.has(slot.id);
     const stored = this.index.accounts.find((s) => s.id === slot.id);
+    if (slot.kind === "apiKey") {
+      if (this.backend === "cli" && !stored?.edition) return false;
+      return typeof this.ctx.getSecret === "function" && !this.missingKeys.has(slot.id);
+    }
     const uid = this.oauthInfo(slot)?.uid;
     if (!uid || stored?.identity !== identity(slot.id, uid)) return false;
-    if (this.backend === "cli" && !stored?.edition) {
+    if (this.backend === "cli") {
       try {
-        const authHost = readAuthHost(profileFiles(this.ctx, slot).authFile);
-        if (this.edition === "domestic" && authHost === "www.codebuddy.ai") return false;
-        if (this.edition === "international" && authHost === "www.codebuddy.cn") return false;
+        const auth = readAuthObject(profileFiles(this.ctx, slot).authFile);
+        if (!auth) return false;
+        const resolved = resolveAuthBillingHost(auth, "cli", this.edition);
+        if (!resolved.ok) return false;
+        if (!stored?.edition && !resolved.explicit) return false;
       } catch {
         return false;
       }
@@ -334,7 +323,22 @@ class AccountStore {
   }
 
   matchingLogin(uid: string): AccountSlot | undefined {
-    return this.index.accounts.find((s) => s.kind === "oauth" && s.identity === identity(s.id, uid));
+    return this.index.accounts.find((s) => {
+      if (s.kind !== "oauth" || s.identity !== identity(s.id, uid)) return false;
+      if (this.backend === "cli" && !s.edition) {
+        try {
+          const auth = readAuthObject(profileFiles(this.ctx, s).authFile);
+          if (auth && !resolveAuthBillingHost(auth, "cli", this.edition).ok) {
+            const opposite: WorkBuddyCliEdition = this.edition === "domestic" ? "international" : "domestic";
+            const oppResolved = resolveAuthBillingHost(auth, "cli", opposite);
+            if (oppResolved.ok && oppResolved.explicit) return false;
+          }
+        } catch {
+          // Leave existing matching intact if the old auth file cannot be read.
+        }
+      }
+      return true;
+    });
   }
 
   renew(existing: AccountSlot, fresh: AccountSlot): void {
@@ -342,7 +346,11 @@ class AccountStore {
     const target = profileFiles(this.ctx, existing).authFile;
     const previous = this.index;
     this.save({
-      accounts: this.slots.map((slot) => slot === existing ? { ...slot, enabled: true } : slot),
+      accounts: this.slots.map((slot) =>
+        slot === existing
+          ? { ...slot, enabled: true, ...(this.backend === "cli" && { edition: this.edition }) }
+          : slot
+      ),
       activeAccountId: existing.id,
     });
     try {
@@ -507,6 +515,15 @@ async function addAccount(
     checkCancelled(signal);
     const auth = store.oauthInfo(slot);
     if (!auth?.signedIn || !auth.uid) throw new AccountError(text("No isolated sign-in was saved. Try again.", "未保存独立登录信息，请重试。"));
+    if (store.backend === "cli") {
+      const authObj = readAuthObject(profileFiles(ctx, slot).authFile);
+      if (!authObj || !resolveAuthBillingHost(authObj, "cli", store.edition).ok) {
+        throw new AccountError(text(
+          "The signed-in account does not match the selected CLI edition.",
+          "登录账号所属站点与当前独立 CLI 站点不匹配。",
+        ));
+      }
+    }
     const existing = store.matchingLogin(auth.uid);
     if (existing) {
       if (hooks.inUse(existing.id)) throw new AccountError(inUse);

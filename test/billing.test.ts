@@ -115,7 +115,16 @@ describe("isolated billing requests", () => {
     await failure(fetchCredits(ctx, { ...target, edition: "international" }), "invalid-host");
     signIn({ domain: "https://www.codebuddy.cn" });
     await failure(fetchCheckinStatus(ctx, { ...target, edition: "international" }), "invalid-host");
-    expect(calls).toHaveLength(3);
+
+    // Conflicting domain and JWT iss are rejected even when each individually belongs to the allowlist.
+    signIn({ domain: "https://www.codebuddy.cn", accessToken: `mock.${intlClaims}.test` });
+    await failure(fetchCredits(ctx, { ...target, edition: "domestic" }), "invalid-host");
+    // Matching normalized domain and issuer pass.
+    const domClaims = Buffer.from(JSON.stringify({ iss: "https://www.codebuddy.cn" })).toString("base64url");
+    replies.push(credits());
+    signIn({ domain: "https://copilot.tencent.com", accessToken: `mock.${domClaims}.test` });
+    await fetchCredits(ctx, { ...target, edition: "domestic" });
+    expect(calls).toHaveLength(4);
   });
 
   test("refuses untrusted domains and redirects without following them", async () => {
