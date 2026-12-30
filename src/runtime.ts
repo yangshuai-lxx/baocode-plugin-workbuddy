@@ -44,12 +44,34 @@ const ALLOWED_BILLING_HOSTS: ReadonlySet<string> = new Set([
   "www.codebuddy.ai",
 ]);
 
+const OIDC_ISSUER_PATH_PATTERN = /^\/auth(?:-v2)?\/realms\/[a-z0-9_-]+\/?$/i;
+
 function normalizeBillingHostCandidate(raw: string, backend: WorkBuddyBackendKind): string {
   const host = raw.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
-  if (host === "copilot.tencent.com") {
+  if (host === "copilot.tencent.com" || host === "www.codebuddy.cn" || host === "www.workbuddy.cn") {
     return backend === "desktop" ? "www.workbuddy.cn" : "www.codebuddy.cn";
   }
   return host;
+}
+
+function normalizeIssuerHostCandidate(raw: string, backend: WorkBuddyBackendKind): string {
+  const trimmed = raw.trim();
+  if (/^https:\/\//i.test(trimmed)) {
+    const parsed = URL.parse(trimmed);
+    if (
+      parsed &&
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.port &&
+      !parsed.search &&
+      !parsed.hash &&
+      (parsed.pathname === "/" || OIDC_ISSUER_PATH_PATTERN.test(parsed.pathname))
+    ) {
+      return normalizeBillingHostCandidate(parsed.hostname, backend);
+    }
+  }
+  return normalizeBillingHostCandidate(trimmed, backend);
 }
 
 export function decodeJwtPayload(token: unknown): Record<string, unknown> {
@@ -72,7 +94,7 @@ export function resolveAuthBillingHost(
   const domainRaw = asString(auth.domain);
   const issRaw = asString(claims.iss);
   const domainHost = domainRaw ? normalizeBillingHostCandidate(domainRaw, backend) : null;
-  const issHost = issRaw ? normalizeBillingHostCandidate(issRaw, backend) : null;
+  const issHost = issRaw ? normalizeIssuerHostCandidate(issRaw, backend) : null;
 
   if (domainHost !== null && !ALLOWED_BILLING_HOSTS.has(domainHost)) return { ok: false };
   if (issHost !== null && !ALLOWED_BILLING_HOSTS.has(issHost)) return { ok: false };

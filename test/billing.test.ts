@@ -140,6 +140,41 @@ describe("isolated billing requests", () => {
     expect(calls).toHaveLength(0);
   });
 
+  test("accepts real OIDC realm issuer URLs while still rejecting arbitrary or mismatched paths", async () => {
+    const token = (iss: string) => `mock.${Buffer.from(JSON.stringify({ iss })).toString("base64url")}.test`;
+    expect(resolveAuthBillingHost({
+      domain: "www.codebuddy.cn",
+      accessToken: token("https://www.codebuddy.cn/auth/realms/copilot"),
+    }, "cli", "domestic")).toEqual({ ok: true, host: "www.codebuddy.cn", explicit: true });
+    expect(resolveAuthBillingHost({
+      domain: "copilot.tencent.com",
+      accessToken: token("https://www.codebuddy.cn/auth-v2/realms/copilot"),
+    }, "cli", "domestic")).toEqual({ ok: true, host: "www.codebuddy.cn", explicit: true });
+    expect(resolveAuthBillingHost({
+      domain: "www.workbuddy.cn",
+      accessToken: token("https://www.codebuddy.cn/auth/realms/copilot"),
+    }, "cli", "domestic")).toEqual({ ok: true, host: "www.codebuddy.cn", explicit: true });
+    expect(resolveAuthBillingHost({
+      domain: "www.codebuddy.ai",
+      accessToken: token("https://www.codebuddy.ai/auth/realms/copilot"),
+    }, "cli", "international")).toEqual({ ok: true, host: "www.codebuddy.ai", explicit: true });
+    expect(resolveAuthBillingHost({
+      domain: "www.workbuddy.cn",
+      accessToken: token("https://www.workbuddy.cn/auth/realms/copilot"),
+    }, "desktop")).toEqual({ ok: true, host: "www.workbuddy.cn", explicit: true });
+
+    for (const invalid of [
+      { domain: "www.codebuddy.cn", accessToken: token("https://www.codebuddy.ai/auth/realms/copilot") },
+      { domain: "www.codebuddy.cn", accessToken: token("https://www.codebuddy.cn/other/path") },
+      { domain: "www.codebuddy.cn", accessToken: token("https://evil.test/auth/realms/copilot") },
+      { domain: "www.codebuddy.cn", accessToken: token("https://www.codebuddy.cn:8443/auth/realms/copilot") },
+      { domain: "www.codebuddy.cn", accessToken: token("https://www.codebuddy.cn/auth/realms/copilot?x=1") },
+      { domain: "https://www.codebuddy.cn/auth/realms/copilot" },
+    ]) {
+      expect(resolveAuthBillingHost(invalid, "cli", "domestic")).toEqual({ ok: false });
+    }
+  });
+
   test("refuses untrusted domains and redirects without following them", async () => {
     for (const domain of ["www.workbuddy.cn.evil.test", "www.codebuddy.cn:8443", "https://evil.test@www.codebuddy.cn",
       "http://www.codebuddy.cn", "www.codebuddy.ai/path", "staging.workbuddy.cn", "www.workbuddy.cn?query"]) {

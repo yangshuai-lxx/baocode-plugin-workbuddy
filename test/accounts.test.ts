@@ -608,6 +608,13 @@ describe("Isolated browser account lifecycle", () => {
     f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "https://www.codebuddy.cn", accessToken: `mock.${intlClaims}.sig` });
     expect((await f.action("sign-in", { label: "should-fail-conflict" })).ok).toBe(false);
     expect(accountsFor(f.ctx).slots).toHaveLength(countBefore);
+
+    // Real domestic OIDC realm issuer URL passes addAccount and isSignedIn.
+    const oidcDomClaims = Buffer.from(JSON.stringify({ iss: "https://www.codebuddy.cn/auth/realms/copilot" })).toString("base64url");
+    f.host.env.WB_TEST_UID = "real-oidc-dom-uid";
+    f.host.env.WB_TEST_AUTH = JSON.stringify({ domain: "copilot.tencent.com", accessToken: `mock.${oidcDomClaims}.sig` });
+    expect((await f.action("sign-in", { label: "oidc-dom" })).ok).toBe(true);
+    expect(accountsFor(f.ctx).current()?.label).toBe("oidc-dom");
     delete f.host.env.WB_TEST_AUTH;
     expect(keyId).toBeTruthy();
   });
