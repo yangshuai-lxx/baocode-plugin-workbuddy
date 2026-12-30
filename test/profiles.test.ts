@@ -290,3 +290,30 @@ test("auxiliary launches use prepared discovery and an isolated account", async 
   const result = await runWorkBuddyAuxiliaryPrompt(host, { prompt: "mock", systemPrompt: "private fixture" }, new AbortController().signal, null, paths);
   expect(JSON.parse(result.text)).toEqual({ isolated: true, keyed: true, resumed: null });
 });
+
+test("host CODEBUDDY_INTERNET_ENVIRONMENT never overrides configured cliEdition", async () => {
+  const cliFixture = fixture("cli");
+  cliFixture.ctx.env.CODEBUDDY_INTERNET_ENVIRONMENT = "foreign";
+  cliFixture.ctx.proxyEnv!.codebuddy_internet_environment = "foreign";
+
+  const defaultPrepared = await prepareProfile(cliFixture.ctx, cliFixture.slot, cliFixture.base);
+  const defaultEnv = buildWorkBuddyEnv(defaultPrepared.host, defaultPrepared.paths);
+  expect(defaultEnv.CODEBUDDY_INTERNET_ENVIRONMENT).toBe("internal");
+
+  cliFixture.ctx.config.cliEdition = "international";
+  const intlPrepared = await prepareProfile(cliFixture.ctx, cliFixture.slot, cliFixture.base);
+  const intlEnv = buildWorkBuddyEnv(intlPrepared.host, intlPrepared.paths);
+  expect(Object.keys(intlEnv).filter((key) => key.toLowerCase() === "codebuddy_internet_environment")).toEqual([]);
+
+  cliFixture.ctx.config.cliEdition = "domestic";
+  const domesticPrepared = await prepareProfile(cliFixture.ctx, cliFixture.slot, cliFixture.base);
+  const domesticEnv = buildWorkBuddyEnv(domesticPrepared.host, domesticPrepared.paths);
+  expect(domesticEnv.CODEBUDDY_INTERNET_ENVIRONMENT).toBe("internal");
+
+  const desktopFixture = fixture("desktop");
+  desktopFixture.ctx.env.CODEBUDDY_INTERNET_ENVIRONMENT = "internal";
+  desktopFixture.ctx.config.cliEdition = "domestic";
+  const desktopPrepared = await prepareProfile(desktopFixture.ctx, desktopFixture.slot, desktopFixture.base);
+  const desktopEnv = buildWorkBuddyEnv(desktopPrepared.host, desktopPrepared.paths);
+  expect(Object.keys(desktopEnv).filter((key) => key.toLowerCase() === "codebuddy_internet_environment")).toEqual([]);
+});

@@ -129,6 +129,27 @@
           "cli": { "en": "Standalone CodeBuddy CLI only", "zh": "仅独立 CodeBuddy CLI" }
         }
       },
+      "cliEdition": {
+        "type": "enum",
+        "enum": ["domestic", "international"],
+        "default": "domestic",
+        "group": {
+          "en": "Runtime",
+          "zh": "运行环境"
+        },
+        "title": {
+          "en": "Standalone CLI edition",
+          "zh": "独立 CLI 站点"
+        },
+        "description": {
+          "en": "Choose which service standalone CodeBuddy CLI signs in and connects to. Defaults to China (Domestic); does not affect WorkBuddy Desktop.",
+          "zh": "选择独立 CodeBuddy CLI 登录与连接的站点。默认为国内版，不影响 WorkBuddy 桌面端。"
+        },
+        "enumLabels": {
+          "domestic": { "en": "China (Domestic · codebuddy.cn)", "zh": "国内版（codebuddy.cn）" },
+          "international": { "en": "International (Global · codebuddy.ai)", "zh": "国际版（codebuddy.ai）" }
+        }
+      },
       "cliPath": {
         "type": "string",
         "pathKind": "file",

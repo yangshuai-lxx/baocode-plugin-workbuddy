@@ -31,6 +31,7 @@ export const DEFAULT_APP_PATHS = [
 
 export type WorkBuddyProxyMode = "bypass-workbuddy" | "system" | "follow";
 export type WorkBuddyRuntimeMode = "auto" | "desktop" | "cli";
+export type WorkBuddyCliEdition = "domestic" | "international";
 export type WorkBuddyBackendKind = "desktop" | "cli";
 
 export const WORKBUDDY_BYPASS_DOMAINS: readonly string[] = [
@@ -1025,6 +1026,10 @@ export function resolveRuntimeMode(config?: Record<string, unknown>): WorkBuddyR
   return mode === "desktop" || mode === "cli" ? mode : "auto";
 }
 
+export function resolveCliEdition(config?: Record<string, unknown>): WorkBuddyCliEdition {
+  return asString(config?.cliEdition) === "international" ? "international" : "domestic";
+}
+
 function isNodeCliScript(command: string, platform = process.platform): boolean {
   return /\.(?:[mc]?js)$/i.test(command) ||
     (platform === "win32" && /(?:^|[\\/])bin[\\/]codebuddy$/i.test(command));
@@ -1506,6 +1511,7 @@ export function buildRuntimeConfigSignature(
   return JSON.stringify({
     network: buildNetworkConfigSignature(ctx),
     runtimeMode: resolveRuntimeMode(cfg),
+    cliEdition: resolveCliEdition(cfg),
     cliPath: asString(cfg.cliPath) ?? "",
     appPath: asString(cfg.appPath) ?? "",
     configDir: asString(cfg.configDir) ?? "",
@@ -1540,14 +1546,16 @@ export function buildWorkBuddyEnv(
   if (paths.backend === "cli") {
     const env = Object.fromEntries(Object.entries(base).filter(([key]) =>
       !/^(WORKBUDDY_|CLIENT_INFO_)/i.test(key) &&
-      !/^(CODEBUDDY_HOST|CODEBUDDY_FORCE_LITE_WB_BUNDLE|CODEBUDDY_FORCE_HEADLESS_BUNDLE|CODEBUDDY_CONFIG_DIR|CODEBUDDY_DISABLE_IDE|DISABLE_AUTOUPDATER)$/i.test(key),
+      !/^(CODEBUDDY_HOST|CODEBUDDY_FORCE_LITE_WB_BUNDLE|CODEBUDDY_FORCE_HEADLESS_BUNDLE|CODEBUDDY_CONFIG_DIR|CODEBUDDY_DISABLE_IDE|CODEBUDDY_INTERNET_ENVIRONMENT|DISABLE_AUTOUPDATER)$/i.test(key),
     ));
+    const cliEdition = resolveCliEdition(ctx.config);
     return {
       ...env,
       ...disableBackgroundPlugins,
       CODEBUDDY_FORCE_HEADLESS_BUNDLE: "1",
       CODEBUDDY_CONFIG_DIR: paths.configDir,
       CODEBUDDY_DISABLE_IDE: "1",
+      ...(cliEdition === "domestic" ? { CODEBUDDY_INTERNET_ENVIRONMENT: "internal" } : {}),
       DISABLE_AUTOUPDATER: "1",
     };
   }

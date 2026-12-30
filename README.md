@@ -59,7 +59,7 @@
 
 - `auto` — **自动（桌面端优先）**：优先使用 WorkBuddy 桌面端，未检测到时自动查找独立 CodeBuddy CLI。
 - `desktop` — **仅 WorkBuddy 桌面端**：默认使用桌面端内置 CLI 与 `~/.workbuddy`。
-- `cli` — **仅独立 CodeBuddy CLI**：默认使用独立 CLI 与 `~/.codebuddy`；桌面端与独立 CLI 两套运行环境各自维护独立的账号列表。
+- `cli` — **仅独立 CodeBuddy CLI**：默认使用独立 CLI 与 `~/.codebuddy`；桌面端与独立 CLI 两套运行环境各自维护独立的账号列表。可通过 **独立 CLI 站点**（`cliEdition`）切换登录与连接的服务，默认为国内版（`domestic` / `codebuddy.cn`），也可切换为国际版（`international` / `codebuddy.ai`）；该选项不影响 WorkBuddy 桌面端。
 
 **桌面端自动识别路径**（`appPath` 留空时）：
 
@@ -137,13 +137,14 @@
 
 ## 完整配置项说明
 
-以下为 `package.json` 中 `configSchema` 的全部 10 个配置项，均可在 **插件 → WorkBuddy** 中直接调整：
+以下为 `package.json` 中 `configSchema` 的全部 11 个配置项，均可在 **插件 → WorkBuddy** 中直接调整：
 
 | 中文名称 | 键名 | 类型 | 默认值 | 用途说明 |
 | --- | --- | --- | --- | --- |
 | 每日自动签到 | `autoCheckin` | `boolean` | `true` | 每天按北京时间为当前运行环境中已启用的浏览器账号签到；启动时检查当天是否漏签，关闭后仅手动签到。 |
 | 默认模型 ID | `defaultModel` | `string` | 留空（自动） | 模型选择器设为「默认」时使用的模型 ID（如 `custom-local:deepseek-v4.1-flash`）；留空优先选首个启用的自定义模型，其次使用 CLI 当前模型。 |
 | 运行模式 | `runtimeMode` | `enum` | `auto` | 可选 `auto`（自动（桌面端优先））、`desktop`（仅 WorkBuddy 桌面端）、`cli`（仅独立 CodeBuddy CLI）。 |
+| 独立 CLI 站点 | `cliEdition` | `enum` | `domestic` | 可选 `domestic`（国内版 `codebuddy.cn`，默认）或 `international`（国际版 `codebuddy.ai`）；仅作用于独立 CodeBuddy CLI，不影响桌面端。 |
 | 独立 CodeBuddy CLI 路径 | `cliPath` | `string` | 留空（自动检测） | 手动指定独立 CodeBuddy CLI 命令或 JavaScript 入口路径；留空自动查找原生版或 npm 版。 |
 | WorkBuddy 应用路径 | `appPath` | `string` | 留空（自动检测） | 指定桌面端安装目录（如 `C:\Program Files\WorkBuddy`）、`versions/<ver>`、macOS `.app`、可执行文件、`cli` 目录或 `bin/codebuddy`。 |
 | 数据目录 | `configDir` | `string` | `~/.workbuddy` 或 `~/.codebuddy` | `models.json`、离线模型元数据与内置运行时的来源目录（绝不是插件保存私有账号的目录）。 |

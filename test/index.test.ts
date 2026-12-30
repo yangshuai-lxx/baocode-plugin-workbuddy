@@ -29,6 +29,7 @@ import {
   readAuthSummary,
   readCustomModels,
   readSnapshotCatalog,
+  resolveCliEdition,
   resolveCliFromAppCandidate,
   resolveCliSpawn,
   resolveNodeSpawn,
@@ -672,6 +673,45 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{APP
     expect(signature("invalid", "a")).toBe(signature("auto", "a"));
   });
 
+  test("resolves standalone CLI edition and scopes CODEBUDDY_INTERNET_ENVIRONMENT to CLI mode", () => {
+    expect(resolveCliEdition()).toBe("domestic");
+    expect(resolveCliEdition({})).toBe("domestic");
+    expect(resolveCliEdition({ cliEdition: "domestic" })).toBe("domestic");
+    expect(resolveCliEdition({ cliEdition: "international" })).toBe("international");
+    expect(resolveCliEdition({ cliEdition: "invalid" })).toBe("domestic");
+    expect(resolveCliEdition({ cliEdition: "  " })).toBe("domestic");
+
+    const cliPaths: WorkBuddyPaths = { ...desktopPaths, backend: "cli", cliCommand: "codebuddy.exe", configDir: "C:\\Users\\alice\\.codebuddy" };
+    const pollutedEnv = {
+      CodeBuddy_Internet_Environment: "custom",
+      FIXTURE_KEEP: "1",
+    };
+    const pollutedProxy = {
+      codebuddy_internet_environment: "internal",
+    };
+
+    const cliDefault = buildWorkBuddyEnv({ env: pollutedEnv, proxyEnv: pollutedProxy }, cliPaths);
+    expect(cliDefault.CODEBUDDY_INTERNET_ENVIRONMENT).toBe("internal");
+    expect(Object.keys(cliDefault).filter((key) => key.toLowerCase() === "codebuddy_internet_environment")).toEqual(["CODEBUDDY_INTERNET_ENVIRONMENT"]);
+
+    const cliDomestic = buildWorkBuddyEnv({ env: pollutedEnv, proxyEnv: pollutedProxy, config: { cliEdition: "domestic" } }, cliPaths);
+    expect(cliDomestic.CODEBUDDY_INTERNET_ENVIRONMENT).toBe("internal");
+
+    const cliIntl = buildWorkBuddyEnv({ env: pollutedEnv, proxyEnv: pollutedProxy, config: { cliEdition: "international" } }, cliPaths);
+    expect(Object.keys(cliIntl).filter((key) => key.toLowerCase() === "codebuddy_internet_environment")).toEqual([]);
+
+    const cliInvalid = buildWorkBuddyEnv({ env: pollutedEnv, proxyEnv: pollutedProxy, config: { cliEdition: "unknown" } }, cliPaths);
+    expect(cliInvalid.CODEBUDDY_INTERNET_ENVIRONMENT).toBe("internal");
+
+    const desktopEnv = buildWorkBuddyEnv({ env: {}, config: { cliEdition: "domestic" } }, desktopPaths);
+    expect(desktopEnv.CODEBUDDY_INTERNET_ENVIRONMENT).toBeUndefined();
+
+    const sig = (cliEdition?: string) => buildRuntimeConfigSignature({ env: {}, config: { runtimeMode: "cli", cliEdition } });
+    expect(sig("domestic")).not.toBe(sig("international"));
+    expect(sig(undefined)).toBe(sig("domestic"));
+    expect(sig("invalid")).toBe(sig("domestic"));
+  });
+
   test("keeps proxy credentials out of descriptions and config signatures but tracks their changes", () => {
     const env = { HTTP_PROXY: "http://127.0.0.1:7890", NO_PROXY: "old.test" };
     const proxyEnv = { HTTPS_PROXY: "socks5://demo:fake-password@127.0.0.1:1080" };
@@ -733,6 +773,31 @@ describe("workbuddy status panel and health checks", () => {
     const health = buildHealthResult(basePaths, account, [], "win32");
     expect(health.status).toBe("ready");
     expect(health.version).toBe("5.5.6");
+  });
+
+  test("shows CLI edition row in status panel only for standalone CLI mode", () => {
+    const getEditionRow = (panel: PluginStatusPanel) =>
+      panel.cards.find((c) => c.id === "runtime")?.rows.find((r) => {
+        const lbl = r.label as { en?: string; zh?: string };
+        return lbl.en === "CLI edition" && lbl.zh === "CLI 站点";
+      });
+
+    const cliPaths: WorkBuddyPaths = { ...basePaths, backend: "cli", cliCommand: "C:\\Tools\\codebuddy.exe", cliEntry: null, cliDir: null, nodePath: null };
+    const cliDefault = buildStatusPanel({ paths: cliPaths, account: null, models: [], defaultModel: null, platform: "win32", mode: "cli" });
+    expect(getEditionRow(cliDefault)?.value).toMatchObject({ en: "China (Domestic · codebuddy.cn)", zh: "国内版（codebuddy.cn）" });
+
+    const cliIntl = buildStatusPanel({ paths: cliPaths, account: null, models: [], defaultModel: null, platform: "win32", mode: "cli", cliEdition: "international" });
+    expect(getEditionRow(cliIntl)?.value).toMatchObject({ en: "International (codebuddy.ai)", zh: "国际版（codebuddy.ai）" });
+
+    const desktopPanel = buildStatusPanel({
+      paths: basePaths, account,
+      models: [{ id: "hy3", label: "Hy3", isCustom: false, supportedEfforts: [] }],
+      defaultModel: "hy3",
+      platform: "win32",
+      mode: "desktop",
+      cliEdition: "international",
+    });
+    expect(getEditionRow(desktopPanel)).toBeUndefined();
   });
 
   test("reports configured proxy behavior without claiming the whole connection is direct", () => {
@@ -1162,6 +1227,7 @@ describe("workbuddy kernel manifest and lifecycle", () => {
     expect(pkg.dependencies).toBeUndefined();
     expect(pkg.baocode.configSchema.bypassProxy).toBeUndefined();
     expect(pkg.baocode.configSchema.runtimeMode).toMatchObject({ type: "enum", enum: ["auto", "desktop", "cli"], default: "auto" });
+    expect(pkg.baocode.configSchema.cliEdition).toMatchObject({ type: "enum", enum: ["domestic", "international"], default: "domestic" });
     expect(pkg.baocode.configSchema.cliPath).toMatchObject({ type: "string", pathKind: "file" });
     expect(pkg.baocode.configSchema.proxyMode).toMatchObject({
       type: "enum",

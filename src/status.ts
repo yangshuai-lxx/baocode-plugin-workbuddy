@@ -11,6 +11,7 @@ import type { QuotaGroup } from "./billing.ts";
 import { INSTALL_CLI_ACTION, nativeInstallCommand, supportsNativeInstall } from "./install.ts";
 import {
   hasResolvedCli,
+  type WorkBuddyCliEdition,
   type WorkBuddyModelInfo,
   type WorkBuddyPaths,
   type WorkBuddyProxyMode,
@@ -154,6 +155,7 @@ export function buildStatusPanel(params: {
   platform?: NodeJS.Platform;
   arch?: string;
   mode?: WorkBuddyRuntimeMode;
+  cliEdition?: WorkBuddyCliEdition;
   network?: {
     proxyMode: WorkBuddyProxyMode;
     hostProxyUrl: string | null;
@@ -161,7 +163,7 @@ export function buildStatusPanel(params: {
 }): PluginStatusPanel {
   const {
     paths, account, models, defaultModel, credits, checkin, byok,
-    platform = process.platform, mode = "auto", network,
+    platform = process.platform, mode = "auto", cliEdition = "domestic", network,
   } = params;
   const customModels = models.filter((m) => m.isCustom);
   const canOpenApp = platform === "darwin"
@@ -175,6 +177,14 @@ export function buildStatusPanel(params: {
   const version = paths.appVersion ?? paths.cliVersion;
   const runtimeRows: PluginStatusRow[] = [
     { label: t("Runtime mode", "运行模式"), value: runtimeLabel },
+    ...(backend === "cli"
+      ? [{
+          label: t("CLI edition", "CLI 站点"),
+          value: cliEdition === "international"
+            ? t("International (codebuddy.ai)", "国际版（codebuddy.ai）")
+            : t("China (Domestic · codebuddy.cn)", "国内版（codebuddy.cn）"),
+        }]
+      : []),
     {
       label: backend === "cli" ? t("CLI path", "CLI 路径") : t("Install path", "安装路径"),
       value: paths.backend === "desktop" ? paths.appPath ?? binary : binary,

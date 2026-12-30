@@ -31,6 +31,7 @@ import {
   probeWorkBuddyCli,
   readCustomModels,
   readSnapshotFallbackModels,
+  resolveCliEdition,
   resolvePreferredDefaultModel,
   resolveProxyMode,
   resolveRuntimeMode,
@@ -193,6 +194,7 @@ function buildCurrentStatus(ctx: KernelHostContext, source = current(ctx)): Plug
     models,
     defaultModel: resolvePreferredDefaultModel(ctx, models, currentModelId),
     mode: resolveRuntimeMode(ctx.config),
+    cliEdition: resolveCliEdition(ctx.config),
     network: { proxyMode: resolveProxyMode(ctx.config), hostProxyUrl: describeHostProxyUrl(ctx.proxyEnv) },
     credits: {
       remaining: quota?.remaining ?? null,
