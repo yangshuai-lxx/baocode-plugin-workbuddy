@@ -59,7 +59,9 @@
 
 - `auto` — **自动（桌面端优先）**：优先使用 WorkBuddy 桌面端，未检测到时自动查找独立 CodeBuddy CLI。
 - `desktop` — **仅 WorkBuddy 桌面端**：默认使用桌面端内置 CLI 与 `~/.workbuddy`。
-- `cli` — **仅独立 CodeBuddy CLI**：默认使用独立 CLI 与 `~/.codebuddy`；桌面端与独立 CLI 两套运行环境各自维护独立的账号列表。可通过 **独立 CLI 站点**（`cliEdition`）切换登录与连接的服务，默认为国内版（`domestic` / `codebuddy.cn`），也可切换为国际版（`international` / `codebuddy.ai`）；国内版与国际版各自维护独立的账号列表，该选项不影响 WorkBuddy 桌面端。
+- `cli` — **仅独立 CodeBuddy CLI**，默认使用 `~/.codebuddy`。**独立 CLI 站点**（`cliEdition`）默认选国内版（`domestic` / `codebuddy.cn`），可切换到国际版（`international` / `codebuddy.ai`）。两站和 WorkBuddy 桌面端各用独立的账号列表，切换站点不影响桌面端。
+
+升级后，若旧 CLI 账号显示已退出，请先选对站点，再用浏览器重新登录或在「添加 API Key」中重新输入原密钥。当前列表中未绑定站点的同一密钥会沿用原账号并激活。
 
 **桌面端自动识别路径**（`appPath` 留空时）：
 

@@ -119,10 +119,11 @@ function readIndex(file: string): string | null {
   return readFileSync(file, "utf8");
 }
 
-function readAuthObject(authFile: string): Record<string, unknown> | null {
+function readAuthObject(authFile: string, ignoreLoggedOut = false): Record<string, unknown> | null {
   try {
     const stat = lstatSync(authFile);
-    if (!stat.isFile() || stat.nlink !== 1 || lstatSync(`${authFile}.logged-out`, { throwIfNoEntry: false })) return null;
+    if (!stat.isFile() || stat.nlink !== 1) return null;
+    if (!ignoreLoggedOut && lstatSync(`${authFile}.logged-out`, { throwIfNoEntry: false })) return null;
     const session = JSON.parse(readFileSync(authFile, "utf8")) as Record<string, unknown>;
     return session?.auth && typeof session.auth === "object" && !Array.isArray(session.auth)
       ? (session.auth as Record<string, unknown>)
@@ -322,17 +323,22 @@ class AccountStore {
     this.save({ accounts: [...this.slots, item], activeAccountId: slot.id });
   }
 
+  bindLegacyKey(existing: AccountSlot, label: string): void {
+    this.save({
+      accounts: this.slots.map((slot) => slot === existing ? { ...slot, edition: this.edition, enabled: true, label } : slot),
+      activeAccountId: existing.id,
+    });
+    this.missingKeys.delete(existing.id);
+  }
+
   matchingLogin(uid: string): AccountSlot | undefined {
     return this.index.accounts.find((s) => {
       if (s.kind !== "oauth" || s.identity !== identity(s.id, uid)) return false;
       if (this.backend === "cli" && !s.edition) {
         try {
-          const auth = readAuthObject(profileFiles(this.ctx, s).authFile);
-          if (auth && !resolveAuthBillingHost(auth, "cli", this.edition).ok) {
-            const opposite: WorkBuddyCliEdition = this.edition === "domestic" ? "international" : "domestic";
-            const oppResolved = resolveAuthBillingHost(auth, "cli", opposite);
-            if (oppResolved.ok && oppResolved.explicit) return false;
-          }
+          // Signing out does not change which site owns the old profile.
+          const auth = readAuthObject(profileFiles(this.ctx, s).authFile, true);
+          if (auth && !resolveAuthBillingHost(auth, "cli", this.edition).ok) return false;
         } catch {
           // Leave existing matching intact if the old auth file cannot be read.
         }
@@ -437,7 +443,7 @@ function requireVault(ctx: KernelHostContext): void {
   if (!ctx.getSecret || !ctx.setSecret || !ctx.deleteSecret) throw new AccountError(vaultError);
 }
 
-async function addKey(ctx: Host, store: AccountStore, slot: AccountSlot, signal: AbortSignal): Promise<AccountResult> {
+async function addKey(ctx: Host, store: AccountStore, slot: AccountSlot, signal: AbortSignal, defaultLabel: string): Promise<AccountResult> {
   requireVault(ctx);
   const title = text("Add WorkBuddy API Key", "添加 WorkBuddy API Key");
   const message = text("Stored only in the system keychain.", "密钥仅保存到系统密钥链。");
@@ -460,7 +466,12 @@ async function addKey(ctx: Host, store: AccountStore, slot: AccountSlot, signal:
     if (existing.kind !== "apiKey") continue;
     const stored = await ctx.getSecret(secretName(existing)).catch(() => { throw new AccountError(vaultError); });
     checkCancelled(signal);
-    if (stored === value) throw new AccountError(text("This API key is already in the list.", "该 API Key 已添加。"));
+    if (stored !== value) continue;
+    if (store.backend === "cli" && !existing.edition) {
+      store.bindLegacyKey(existing, slot.label === defaultLabel ? existing.label : slot.label);
+      return { ok: true, message: text("API key linked to this CLI edition.", "已将原 API Key 绑定到当前 CLI 站点。") };
+    }
+    throw new AccountError(text("This API key is already in the list.", "该 API Key 已添加。"));
   }
   const key = secretName(slot);
   try {
@@ -500,11 +511,12 @@ async function addAccount(
     if (!kind) throw new AccountError(cancelled);
   }
   if (kind !== "oauth" && kind !== "apiKey") throw new AccountError(text("Choose a sign-in method.", "请选择登录方式。"));
+  const defaultLabel = `${kind === "apiKey" ? "API Key" : "WorkBuddy"} ${store.slots.length + 1}`;
   const slot: AccountSlot = {
     id: randomUUID(), backend: store.backend, ...(store.backend === "cli" && { edition: store.edition }), kind, enabled: true,
-    label: labelFor(label, `${kind === "apiKey" ? "API Key" : "WorkBuddy"} ${store.slots.length + 1}`),
+    label: labelFor(label, defaultLabel),
   };
-  if (kind === "apiKey") return addKey(ctx, store, slot, signal);
+  if (kind === "apiKey") return addKey(ctx, store, slot, signal, defaultLabel);
 
   let committed = false;
   try {

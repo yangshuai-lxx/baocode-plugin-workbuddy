@@ -44,24 +44,22 @@ const ALLOWED_BILLING_HOSTS: ReadonlySet<string> = new Set([
   "www.codebuddy.ai",
 ]);
 
-function normalizeBillingHostCandidate(raw: string, backend: WorkBuddyBackendKind): string | null {
+function normalizeBillingHostCandidate(raw: string, backend: WorkBuddyBackendKind): string {
   const host = raw.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
-  if (!host) return null;
   if (host === "copilot.tencent.com") {
     return backend === "desktop" ? "www.workbuddy.cn" : "www.codebuddy.cn";
   }
   return host;
 }
 
-function readJwtIssuer(token: unknown): string | null {
-  if (typeof token !== "string") return null;
+export function decodeJwtPayload(token: unknown): Record<string, unknown> {
+  if (typeof token !== "string") return {};
   const parts = token.split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return {};
   try {
-    const claims = asRecord(JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")));
-    return asString(claims.iss);
+    return asRecord(JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")));
   } catch {
-    return null;
+    return {};
   }
 }
 
@@ -69,9 +67,10 @@ export function resolveAuthBillingHost(
   auth: Record<string, unknown>,
   backend: WorkBuddyBackendKind,
   edition?: WorkBuddyCliEdition,
+  claims = decodeJwtPayload(auth.accessToken),
 ): AuthHostResolution {
   const domainRaw = asString(auth.domain);
-  const issRaw = readJwtIssuer(auth.accessToken);
+  const issRaw = asString(claims.iss);
   const domainHost = domainRaw ? normalizeBillingHostCandidate(domainRaw, backend) : null;
   const issHost = issRaw ? normalizeBillingHostCandidate(issRaw, backend) : null;
 

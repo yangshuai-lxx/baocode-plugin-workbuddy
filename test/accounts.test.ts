@@ -460,6 +460,78 @@ describe("Isolated browser account lifecycle", () => {
     expect(accountsFor(f.ctx).current()).toBeNull();
   });
 
+  test("preserves a logged-out international legacy profile when the same UID signs in domestically", async () => {
+    const f = fixture();
+    expect((await f.action("sign-in")).ok).toBe(true);
+    const old = f.store.current()!;
+    const { authFile } = profileFor(f.ctx, old);
+    const saved = JSON.parse(readFileSync(f.index, "utf8"));
+    delete saved.accounts[0].edition;
+    writeFileSync(f.index, JSON.stringify(saved));
+    const original = JSON.stringify({ account: { uid: f.host.env.WB_TEST_UID }, auth: { domain: "www.codebuddy.ai", accessToken: "offline" } });
+    writeFileSync(authFile, original);
+    writeFileSync(`${authFile}.logged-out`, "keep");
+    resetAccounts();
+    const store = accountsFor(f.ctx);
+    expect(store.current()).toBeNull();
+    expect(store.matchingLogin(f.host.env.WB_TEST_UID)).toBeUndefined();
+    expect((await f.action("sign-in")).ok).toBe(true);
+    expect(store.slots).toHaveLength(2);
+    expect(store.current()!.id).not.toBe(old.id);
+    expect(store.find(old.id).edition).toBeUndefined();
+    expect(readFileSync(authFile, "utf8")).toBe(original);
+    expect(readFileSync(`${authFile}.logged-out`, "utf8")).toBe("keep");
+  });
+
+  test("rejects CLI sign-in and selection when nonempty sources normalize to empty hosts", async () => {
+    const f = fixture();
+    expect((await f.action("sign-in")).ok).toBe(true);
+    const slot = f.store.current()!;
+    const { authFile } = profileFor(f.ctx, slot);
+    const claims = Buffer.from(JSON.stringify({ iss: "/" })).toString("base64url");
+    for (const auth of [
+      { domain: "https://", accessToken: "offline" },
+      { domain: "www.codebuddy.cn", accessToken: `mock.${claims}.test` },
+    ]) {
+      writeFileSync(authFile, JSON.stringify({ account: { uid: f.host.env.WB_TEST_UID }, auth }));
+      expect(f.store.isSignedIn(slot)).toBe(false);
+      expect(f.store.current()).toBeNull();
+      expect(f.store.select().accountId).toBeNull();
+      Object.assign(f.host.env, { WB_TEST_AUTH: JSON.stringify(auth) });
+      expect((await f.action("sign-in")).ok).toBe(false);
+      expect(f.store.slots).toHaveLength(1);
+    }
+  });
+
+  test.each([false, true])("rebinds a legacy CLI key in place without writing the vault (rename=%s)", async (rename) => {
+    const f = fixture();
+    const id = await f.addKey("legacy");
+    const saved = JSON.parse(readFileSync(f.index, "utf8"));
+    delete saved.accounts[0].edition;
+    saved.accounts[0].enabled = false;
+    saved.activeAccountId = null;
+    writeFileSync(f.index, JSON.stringify(saved));
+    resetAccounts();
+    const store = accountsFor(f.ctx);
+    const [name, value] = [...f.vault.entries()][0]!;
+    f.vault.clear();
+    await f.api.list(f.ctx, { refresh: true });
+    f.vault.set(name, value);
+    let writes = 0;
+    f.host.setSecret = async () => { writes++; };
+    if (rename) Object.assign(f.host, { promptForm: async () => ({ label: "Updated", apiKey: value }) });
+    else f.input.push(value, value);
+    expect((await f.action("add-api-key")).ok).toBe(true);
+    expect(store.current()).toMatchObject({ id, edition: "domestic", enabled: true, label: rename ? "Updated" : "legacy" });
+    expect(store.select().accountId).toBe(id);
+    expect((await f.action("add-api-key")).ok).toBe(false);
+    expect(writes).toBe(0);
+    expect([...f.vault.keys()]).toEqual([name]);
+    resetAccounts();
+    expect(accountsFor(f.ctx).slots).toHaveLength(1);
+    expect(accountsFor(f.ctx).current()?.id).toBe(id);
+  });
+
   test("rejects legacy editionless CLI accounts without explicit provenance, handles same-UID renewal safely, and blocks wrong-edition/conflicting auth", async () => {
     const f = fixture("cli");
     const domesticIndex = join(f.host.pluginDataDir, "accounts-cli.json");

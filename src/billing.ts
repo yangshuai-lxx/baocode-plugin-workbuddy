@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import {
   buildLaunchBaseEnv,
+  decodeJwtPayload,
   resolveAuthBillingHost,
   resolveProxyMode,
   type WorkBuddyBackendKind,
@@ -79,16 +80,6 @@ function timestamp(v: unknown): number | null {
   return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(iso) ? iso : `${iso}+08:00`);
 }
 
-function tokenMetadata(token: string): Fields {
-  const parts = token.split(".");
-  if (parts.length !== 3) return {};
-  try {
-    return fields(JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")));
-  } catch {
-    return {};
-  }
-}
-
 function credentials(ctx: KernelHostContext, target: BillingTarget) {
   const { authFile, backend } = target;
   const signedOut = new BillingError(ctx, "signed-out");
@@ -103,7 +94,7 @@ function credentials(ctx: KernelHostContext, target: BillingTarget) {
   const auth = fields(session.auth);
   const account = fields(session.account);
   const token = text(auth.accessToken);
-  const claims = tokenMetadata(token);
+  const claims = decodeJwtPayload(token);
   const uid = text(account.uid) || text(account.uniqueUserId) || text(claims.sub);
   const tenant = text(account.enterpriseId);
   if (session.loggedOut || auth.loggedOut || text(auth.tokenType).toLowerCase() === "apikey" ||
@@ -114,7 +105,7 @@ function credentials(ctx: KernelHostContext, target: BillingTarget) {
   }
 
   // Auth file and JWT metadata are untrusted hints, never arbitrary request URLs.
-  const resolved = resolveAuthBillingHost(auth, backend, target.edition);
+  const resolved = resolveAuthBillingHost(auth, backend, target.edition, claims);
   if (!resolved.ok) {
     throw new BillingError(ctx, "invalid-host");
   }

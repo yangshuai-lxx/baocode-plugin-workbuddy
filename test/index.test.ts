@@ -2349,7 +2349,7 @@ describe("WorkBuddySession stream-json state machine", () => {
     await resultAt(desktop.stream, 0);
   });
 
-  test("excludes legacy editionless CLI OAuth accounts without explicit provenance from getQuota requests", async () => {
+  test("excludes invalid CLI hosts and legacy editionless OAuth accounts without explicit provenance from getQuota requests", async () => {
     const cli = stubCli("auto", "cli");
     const ctx = cli.hostContext;
     const fetched: string[] = [];
@@ -2364,6 +2364,20 @@ describe("WorkBuddySession stream-json state machine", () => {
       await finishLogin(cli, auth);
       expect((await pending).ok).toBe(true);
 
+      const authFile = cli.launches().find(launch => launch.pid === auth.pid)!.authFile!;
+      const original = readFileSync(authFile, "utf8");
+      const claims = Buffer.from(JSON.stringify({ iss: "/" })).toString("base64url");
+      for (const invalid of [
+        { domain: "https://" },
+        { domain: "www.codebuddy.cn", accessToken: `mock.${claims}.test` },
+      ]) {
+        const session = JSON.parse(original);
+        Object.assign(session.auth, invalid);
+        writeFileSync(authFile, JSON.stringify(session));
+        expect((await workbuddyKernel.getQuota!(ctx, { refresh: true })).account).toBeNull();
+        expect(fetched).toEqual([]);
+      }
+      writeFileSync(authFile, original);
       const indexFile = join(cli.pluginDataDir, "accounts-cli.json");
       const saved = JSON.parse(readFileSync(indexFile, "utf8"));
       delete saved.accounts[0].edition;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import { BillingError, fetchCheckinStatus, fetchCredits, performCheckin, type BillingTarget } from "../src/billing.ts";
+import { resolveAuthBillingHost } from "../src/runtime.ts";
 
 const ctx = { locale: "zh-CN", config: {}, env: {} } as KernelHostContext;
 const ready = { active: true, today_checked_in: false, streak_days: 4, total_credits: 17 };
@@ -125,6 +126,18 @@ describe("isolated billing requests", () => {
     signIn({ domain: "https://copilot.tencent.com", accessToken: `mock.${domClaims}.test` });
     await fetchCredits(ctx, { ...target, edition: "domestic" });
     expect(calls).toHaveLength(4);
+  });
+
+  test("rejects nonempty sources that normalize to empty hosts before billing", async () => {
+    const token = (iss: string) => `mock.${Buffer.from(JSON.stringify({ iss })).toString("base64url")}.test`;
+    expect(resolveAuthBillingHost({ domain: " ", accessToken: token(" ") }, "cli", "domestic"))
+      .toEqual({ ok: true, host: "www.codebuddy.cn", explicit: false });
+    for (const auth of [{ domain: "https://" }, { domain: "www.codebuddy.cn", accessToken: token("/") }]) {
+      expect(resolveAuthBillingHost(auth, "cli", "domestic")).toEqual({ ok: false });
+      signIn(auth);
+      await failure(fetchCredits(ctx, { ...target, backend: "cli", edition: "domestic" }), "invalid-host");
+    }
+    expect(calls).toHaveLength(0);
   });
 
   test("refuses untrusted domains and redirects without following them", async () => {
