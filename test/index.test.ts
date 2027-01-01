@@ -896,55 +896,66 @@ describe("workbuddy status panel and health checks", () => {
     const hostProxy = "http://127.0.0.1:7890";
     const envProxy = "http://127.0.0.1:8899";
 
-    // system: never promises system proxy, never leaks host/env proxy URL, notes credits/check-in direct.
+    // system: plain labels, notes credits/check-in direct, never promises system proxy or leaks URLs.
     for (const [hostProxyUrl, envProxyUrl] of [[null, null], [hostProxy, envProxy]] as const) {
-      const mode = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Network", "网络")!;
+      const mode = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Network mode", "网络模式")!;
       const domestic = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Official domestic", "官方国内服务")!;
       const other = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Other services", "其他服务")!;
-      expect(mode.zh).toContain("不使用 BaoCode 代理");
-      expect(mode.zh).toContain("配置规则");
-      expect(mode.en).toContain("Do not use BaoCode proxy");
-      expect(mode.en).toContain("Configured rules");
-      expect(domestic.zh).toContain("积分与签到直连");
-      expect(domestic.zh).toContain("不承诺自动使用系统代理");
-      expect(domestic.en).toMatch(/credits & check-in direct.*not guaranteed/i);
-      expect(other.zh).toContain("不承诺自动使用系统代理");
-      expect(JSON.stringify([mode, domestic, other])).not.toMatch(/127\.0\.0\.1|7890|8899/);
+      expect(mode).toEqual({ en: "Do not use BaoCode proxy", zh: "不使用 BaoCode 代理" });
+      expect(domestic).toEqual({ en: "Credits & check-in direct", zh: "积分与签到直连" });
+      expect(other).toEqual({ en: "Handled by WorkBuddy", zh: "由 WorkBuddy 自行处理" });
+      expect(JSON.stringify([mode, domestic, other])).not.toMatch(/127\.0\.0\.1|7890|8899|NO_PROXY|system proxy|系统代理/i);
     }
 
-    // follow: distinguishes host proxy vs env proxy vs no proxy, preserves NO_PROXY/loopback.
-    expect(getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Network", "网络")).toMatchObject({
-      en: expect.stringContaining("Follow BaoCode"),
-      zh: expect.stringContaining("跟随 BaoCode"),
+    // follow: distinguishes BaoCode proxy vs env proxy vs none; states local/bypass exceptions once.
+    expect(getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Network mode", "网络模式")).toEqual({
+      en: "Follow BaoCode",
+      zh: "跟随 BaoCode",
     });
-    const followHost = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: hostProxy, envProxyUrl: envProxy }, "Other services", "其他服务")!;
-    expect(followHost.zh).toContain(`BaoCode 代理（${hostProxy}`);
-    expect(followHost.zh).not.toContain(envProxy);
-    expect(followHost.zh).toContain("NO_PROXY");
-    const followEnv = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: envProxy }, "Official domestic", "官方国内服务")!;
-    expect(followEnv.zh).toContain(`环境代理（${envProxy}`);
-    expect(followEnv.en).toMatch(/No BaoCode proxy.*environment proxy.*NO_PROXY/i);
-    const followNone = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Official domestic", "官方国内服务")!;
-    expect(followNone.zh).toContain("未配置 BaoCode 或环境代理");
-    expect(followNone.zh).not.toContain("直连");
-    expect(followNone.en).not.toMatch(/\bdirect\b/i);
+    const followHostDomestic = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: hostProxy, envProxyUrl: envProxy }, "Official domestic", "官方国内服务")!;
+    const followHostOther = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: hostProxy, envProxyUrl: envProxy }, "Other services", "其他服务")!;
+    expect(followHostDomestic).toEqual({ en: `Follow BaoCode (${hostProxy})`, zh: `跟随 BaoCode（${hostProxy}）` });
+    expect(followHostOther).toEqual({
+      en: `Follow BaoCode (${hostProxy}, keeping local/bypass rules)`,
+      zh: `跟随 BaoCode（${hostProxy}，保留本机与已有直连例外）`,
+    });
+    expect(JSON.stringify([followHostDomestic, followHostOther])).not.toContain(envProxy);
 
-    // bypass-workbuddy: domestic in NO_PROXY + credits/check-in direct, others reflect actual proxy source.
-    const smartMode = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Network", "网络")!;
-    expect(smartMode.zh).toContain("智能分流（推荐）");
-    expect(smartMode.en).toContain("Smart routing (Recommended)");
-    const smartDomestic = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null }, "Official domestic", "官方国内服务")!;
-    expect(smartDomestic.zh).toContain("NO_PROXY");
-    expect(smartDomestic.zh).toContain("积分与签到直连");
-    expect(smartDomestic.en).toMatch(/NO_PROXY.*credits & check-in direct/i);
-    const smartOtherHost = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Other services", "其他服务")!;
-    expect(smartOtherHost.zh).toContain(`BaoCode 代理（${hostProxy}`);
-    const smartOtherEnv = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null, envProxyUrl: envProxy }, "Other services", "其他服务")!;
-    expect(smartOtherEnv.zh).toContain(`环境代理（${envProxy}`);
+    const followEnv = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: envProxy }, "Official domestic", "官方国内服务")!;
+    expect(followEnv).toEqual({ en: `Use environment proxy (${envProxy})`, zh: `使用环境代理（${envProxy}）` });
+    const followNoneDomestic = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Official domestic", "官方国内服务")!;
+    const followNoneOther = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Other services", "其他服务")!;
+    expect(followNoneDomestic).toEqual({ en: "No proxy configured", zh: "未配置代理" });
+    expect(followNoneOther).toEqual({
+      en: "No proxy configured (keeping local/bypass rules)",
+      zh: "未配置代理（保留本机与已有直连例外）",
+    });
+    expect(JSON.stringify(followNoneDomestic)).not.toMatch(/\bdirect\b|直连/i);
+
+    // bypass-workbuddy: domestic direct (incl. credits & check-in), others reflect actual proxy source.
+    expect(getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Network mode", "网络模式")).toEqual({
+      en: "Smart routing (Recommended)",
+      zh: "智能分流（推荐）",
+    });
+    expect(getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null }, "Official domestic", "官方国内服务")).toEqual({
+      en: "Direct (incl. credits & check-in)",
+      zh: "直连（含积分和签到）",
+    });
+    expect(getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Other services", "其他服务")).toEqual({
+      en: `Follow BaoCode (${hostProxy}, keeping local/bypass rules)`,
+      zh: `跟随 BaoCode（${hostProxy}，保留本机与已有直连例外）`,
+    });
+    expect(getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null, envProxyUrl: envProxy }, "Other services", "其他服务")).toEqual({
+      en: `Use environment proxy (${envProxy}, keeping local/bypass rules)`,
+      zh: `使用环境代理（${envProxy}，保留本机与已有直连例外）`,
+    });
     const smartOtherNone = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null, envProxyUrl: null }, "Other services", "其他服务")!;
-    expect(smartOtherNone.zh).toContain("未配置 BaoCode 或环境代理");
-    expect(smartOtherNone.zh).not.toContain("直连");
+    expect(smartOtherNone).toEqual({
+      en: "No proxy configured (keeping local/bypass rules)",
+      zh: "未配置代理（保留本机与已有直连例外）",
+    });
     expect(smartOtherNone.en).not.toMatch(/\bdirect\b/i);
+    expect(smartOtherNone.zh).not.toContain("NO_PROXY");
   });
 });
 
