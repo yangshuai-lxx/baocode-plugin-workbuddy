@@ -1405,7 +1405,9 @@ if (args.includes('--help')) {
   if (scenario === 'context-flags' || scenario === 'panel-auth-context') {
     process.stdout.write('  --context-window <auto|default|max|tokens>\n  --autocompact <auto|tokens>\n');
   } else if (scenario === 'autocompact-only') {
-    process.stdout.write('  --autocompact <auto|tokens>\n');
+    process.stdout.write('  --autocompact <tokens>\n');
+  } else if (scenario === 'numeric-autocompact') {
+    process.stdout.write('  --context-window <tokens>\n  --autocompact <tokens>\n');
   } else {
     process.stdout.write('  --model <model>\n');
   }
@@ -2804,6 +2806,19 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(zh.contextsByModel?.["custom-local:single-byok"]).toBeUndefined();
     expect(zh.contextsByModel?.["snap-single"]).toBeUndefined();
 
+    // Enforce CLI minimum 32K for selectable --context-window tiers.
+    const smallTierModels: WorkBuddyModelInfo[] = [
+      { id: "tiny-all", label: "Tiny All", isCustom: true, supportedEfforts: [], contextWindow: 24_000, supportedContextLengths: [16_000, 24_000] },
+      { id: "tiny-mixed", label: "Tiny Mixed", isCustom: true, supportedEfforts: [], contextWindow: 128_000, defaultContextLength: 64_000, supportedContextLengths: [16_000, 64_000, 128_000] },
+    ];
+    const smallList = toModelListResult(smallTierModels, null, "zh", "cli", { supportsContextWindow: true });
+    expect(smallList.contextsByModel?.["tiny-all"]).toBeUndefined();
+    expect(smallList.contextsByModel?.["tiny-mixed"]).toEqual([
+      { id: "default", label: "默认 (64K)" },
+      { id: "64000", label: "64K" },
+      { id: "128000", label: "128K" },
+    ]);
+
     const en = toModelListResult(models, null, "en", "cli", { supportsContextWindow: true });
     expect(en.contextsByModel?.["snap-tiered"]?.[0]).toEqual({ id: "default", label: "Default (300K)" });
     expect(en.contextsByModel?.["snap-no-default"]?.[0]).toEqual({ id: "default", label: "Default" });
@@ -2813,14 +2828,22 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(parseCliSupportedFlags("  --model <m>\n  --context-window <tokens>\n  --autocompact <auto|tokens>")).toEqual({
       contextWindow: true,
       autocompact: true,
+      autocompactAuto: true,
+    });
+    expect(parseCliSupportedFlags("  --model <m>\n  --context-window <tokens>\n  --autocompact <tokens>")).toEqual({
+      contextWindow: true,
+      autocompact: true,
+      autocompactAuto: false,
     });
     expect(parseCliSupportedFlags("  --model <m>\n  --autocompact <tokens>")).toEqual({
       contextWindow: false,
       autocompact: true,
+      autocompactAuto: false,
     });
     expect(parseCliSupportedFlags("  --model <m>")).toEqual({
       contextWindow: false,
       autocompact: false,
+      autocompactAuto: false,
     });
 
     clearWorkBuddyCliFlagsCache();
@@ -2829,14 +2852,14 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(getCachedWorkBuddyCliFlags(modernPaths)).toBeNull();
     const first = await detectWorkBuddyCliFlags(modern.hostContext, modernPaths);
     const second = await detectWorkBuddyCliFlags(modern.hostContext, modernPaths);
-    expect(first).toEqual({ contextWindow: true, autocompact: true });
+    expect(first).toEqual({ contextWindow: true, autocompact: true, autocompactAuto: true });
     expect(second).toEqual(first);
     expect(modern.launches().filter((l) => l.args.includes("--help"))).toHaveLength(1);
 
     const legacy = stubCli("legacy-help", "cli");
     const legacyPaths = resolveWorkBuddyPaths(legacy.hostContext);
     const legacyFlags = await detectWorkBuddyCliFlags(legacy.hostContext, legacyPaths);
-    expect(legacyFlags).toEqual({ contextWindow: false, autocompact: false });
+    expect(legacyFlags).toEqual({ contextWindow: false, autocompact: false, autocompactAuto: false });
     expect(legacy.launches().filter((l) => l.args.includes("--help"))).toHaveLength(1);
     clearWorkBuddyCliFlagsCache();
   });
@@ -2872,7 +2895,7 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
       {
         getCachedCommands: () => [],
         getCachedModels: () => models,
-        getCachedCliFlags: () => ({ contextWindow: true, autocompact: true }),
+        getCachedCliFlags: () => ({ contextWindow: true, autocompact: true, autocompactAuto: true }),
         getDefaultModel: () => "wide",
       },
     );
@@ -3038,7 +3061,7 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
             supportedContextLengths: [200_000, 400_000, 1_000_000],
           },
         ],
-        getCachedCliFlags: () => ({ contextWindow: true, autocompact: true }),
+        getCachedCliFlags: () => ({ contextWindow: true, autocompact: true, autocompactAuto: true }),
         getDefaultModel: () => "wide",
       },
     );
@@ -3063,5 +3086,136 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     ]);
     cli.deliver(req.pid, [resultFrame("resumed with 400k")]);
     await resultAt(cli.stream, 0);
+  });
+
+  test("does not reuse modern CLI flags after switching cliPath to an unsupported legacy binary in the same session", async () => {
+    clearWorkBuddyCliFlagsCache();
+    const cli = stubCli("context-flags", "cli");
+    const legacyEntry = join(cli.root, "legacy-cli.cjs");
+    writeFileSync(legacyEntry, CLI_FIXTURE.replace("scenario === 'context-flags' || scenario === 'panel-auth-context'", "false"));
+
+    const session = new WorkBuddySession(
+      cli.sessionContext({
+        model: "wide",
+        settings: { context: "400000" },
+      }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "wide",
+            label: "Wide",
+            isCustom: false,
+            supportedEfforts: [],
+            contextWindow: 1_000_000,
+            defaultContextLength: 200_000,
+            supportedContextLengths: [200_000, 400_000, 1_000_000],
+          },
+        ],
+        getDefaultModel: () => "wide",
+      },
+    );
+    testSessions.add(session);
+
+    session.rawMessage(userFrame("modern-turn"));
+    const t1 = await cli.incoming(promptIs("modern-turn"));
+    const modernArgs = cli.launches().find((l) => l.pid === t1.pid)!.args;
+    expect(modernArgs.slice(modernArgs.indexOf("--context-window"), modernArgs.indexOf("--context-window") + 2)).toEqual([
+      "--context-window",
+      "400000",
+    ]);
+    expect(modernArgs.slice(modernArgs.indexOf("--autocompact"), modernArgs.indexOf("--autocompact") + 2)).toEqual([
+      "--autocompact",
+      "auto",
+    ]);
+    cli.deliver(t1.pid, [resultFrame("modern ok")]);
+    await resultAt(cli.stream, 0);
+
+    // Switch cliPath to the older binary that lacks --context-window and --autocompact.
+    cli.host.config.cliPath = legacyEntry;
+    session.refreshRuntimeConfig();
+    await waitForExit(t1.pid);
+
+    session.rawMessage(userFrame("legacy-turn"));
+    const t2 = await cli.incoming(promptIs("legacy-turn"));
+    const legacyArgs = cli.launches().find((l) => l.pid === t2.pid)!.args;
+    expect(legacyArgs).not.toContain("--context-window");
+    expect(legacyArgs).not.toContain("--autocompact");
+    cli.deliver(t2.pid, [resultFrame("legacy ok")]);
+    await resultAt(cli.stream, 1);
+    clearWorkBuddyCliFlagsCache();
+  });
+
+  test("omits sub-32K --context-window values and uses numeric --autocompact when auto is not advertised", async () => {
+    clearWorkBuddyCliFlagsCache();
+    const numericCli = stubCli("numeric-autocompact", "cli");
+    const numericSession = new WorkBuddySession(
+      numericCli.sessionContext({
+        model: "wide",
+        settings: { context: "200000" },
+      }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "wide",
+            label: "Wide",
+            isCustom: false,
+            supportedEfforts: [],
+            contextWindow: 400_000,
+            supportedContextLengths: [200_000, 400_000],
+          },
+        ],
+        getDefaultModel: () => "wide",
+      },
+    );
+    testSessions.add(numericSession);
+    numericSession.rawMessage(userFrame("numeric-turn"));
+    const n1 = await numericCli.incoming(promptIs("numeric-turn"));
+    const numericArgs = numericCli.launches().find((l) => l.pid === n1.pid)!.args;
+    expect(numericArgs.slice(numericArgs.indexOf("--context-window"), numericArgs.indexOf("--context-window") + 2)).toEqual([
+      "--context-window",
+      "200000",
+    ]);
+    expect(numericArgs.slice(numericArgs.indexOf("--autocompact"), numericArgs.indexOf("--autocompact") + 2)).toEqual([
+      "--autocompact",
+      "200000",
+    ]);
+    expect(numericArgs).not.toContain("auto");
+    numericCli.deliver(n1.pid, [resultFrame("numeric ok")]);
+    await resultAt(numericCli.stream, 0);
+
+    const tinyCli = stubCli("context-flags", "cli");
+    const tinySession = new WorkBuddySession(
+      tinyCli.sessionContext({
+        model: "tiny",
+        settings: { context: "16000" },
+      }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "tiny",
+            label: "Tiny",
+            isCustom: true,
+            supportedEfforts: [],
+            contextWindow: 24_000,
+          },
+        ],
+        getDefaultModel: () => "tiny",
+      },
+    );
+    testSessions.add(tinySession);
+    expect(await tinySession.rawControl("get_settings", {})).toMatchObject({
+      applied: { model: "tiny", contextSize: null },
+    });
+    tinySession.rawMessage(userFrame("tiny-turn"));
+    const t1 = await tinyCli.incoming(promptIs("tiny-turn"));
+    const tinyArgs = tinyCli.launches().find((l) => l.pid === t1.pid)!.args;
+    expect(tinyArgs).not.toContain("--context-window");
+    expect(tinyArgs).not.toContain("--autocompact");
+    tinyCli.deliver(t1.pid, [resultFrame("tiny ok")]);
+    await resultAt(tinyCli.stream, 0);
+    clearWorkBuddyCliFlagsCache();
   });
 });

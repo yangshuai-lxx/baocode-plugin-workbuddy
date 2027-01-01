@@ -191,7 +191,10 @@ export interface WorkBuddyAuthSummary {
 export interface WorkBuddyCliFlags {
   contextWindow: boolean;
   autocompact: boolean;
+  autocompactAuto: boolean;
 }
+
+export const MIN_CONTEXT_WINDOW_TOKENS = 32_000;
 
 export interface WorkBuddyModelInfo {
   id: string;
@@ -2400,7 +2403,12 @@ export function toModelListResult(
     if (exposeContexts && m.supportedContextLengths && m.supportedContextLengths.length > 1) {
       const upperLimit = m.contextWindow;
       const lengths = [...new Set(m.supportedContextLengths)]
-        .filter((n) => Number.isFinite(n) && n > 0 && (upperLimit === undefined || n <= upperLimit))
+        .filter(
+          (n) =>
+            Number.isFinite(n) &&
+            n >= MIN_CONTEXT_WINDOW_TOKENS &&
+            (upperLimit === undefined || n <= upperLimit),
+        )
         .sort((a, b) => a - b);
       if (lengths.length > 1) {
         const defaultLen =
@@ -2459,24 +2467,37 @@ const cliFlagsCache = new Map<string, WorkBuddyCliFlags>();
 const cliFlagsInflight = new Map<string, Promise<WorkBuddyCliFlags>>();
 
 export function parseCliSupportedFlags(helpOutput: string): WorkBuddyCliFlags {
-  return {
-    contextWindow: /(?:^|\s)--context-window(?:[\s=<]|$)/m.test(helpOutput),
-    autocompact: /(?:^|\s)--autocompact(?:[\s=<]|$)/m.test(helpOutput),
-  };
+  const contextWindow = /(?:^|\s)--context-window(?:[\s=<]|$)/m.test(helpOutput);
+  const autocompactMatch = /(?:^|\s)--autocompact(?:[ \t]+([^\r\n]+))?/m.exec(helpOutput);
+  const autocompact = autocompactMatch !== null;
+  const autocompactSpec = autocompactMatch?.[1] ?? "";
+  const autocompactAuto =
+    autocompact && /<[^>]*\bauto\b[^>]*>|["']auto["']|=auto\b/i.test(autocompactSpec);
+  return { contextWindow, autocompact, autocompactAuto };
+}
+
+function safeRealpath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
 }
 
 function cliFlagsCacheKey(paths: WorkBuddyPaths): string | null {
   if (!hasResolvedCli(paths)) return null;
   const target = paths.backend === "cli" ? paths.cliCommand : paths.cliEntry;
   if (!target) return null;
-  let mtime = "";
+  const realTarget = safeRealpath(target);
+  const nodeKey = paths.nodePath ? safeRealpath(paths.nodePath) : "";
+  let fileId = "";
   try {
-    const st = statSync(target);
-    mtime = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    const st = statSync(realTarget);
+    fileId = `${st.dev}:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}`;
   } catch {
-    mtime = "";
+    fileId = "";
   }
-  return `${paths.backend}:${target}:${paths.cliVersion ?? ""}:${paths.nodePath ?? ""}:${mtime}`;
+  return `${paths.backend}:${realTarget}:${paths.cliVersion ?? ""}:${nodeKey}:${fileId}`;
 }
 
 export function getCachedWorkBuddyCliFlags(paths: WorkBuddyPaths): WorkBuddyCliFlags | null {
@@ -2499,7 +2520,11 @@ export async function detectWorkBuddyCliFlags(
   timeoutMs = CLI_FLAGS_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<WorkBuddyCliFlags> {
-  const none: WorkBuddyCliFlags = { contextWindow: false, autocompact: false };
+  const none: WorkBuddyCliFlags = {
+    contextWindow: false,
+    autocompact: false,
+    autocompactAuto: false,
+  };
   const key = cliFlagsCacheKey(paths);
   if (!key || signal?.aborted) return none;
   const cached = cliFlagsCache.get(key);
