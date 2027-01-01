@@ -159,6 +159,7 @@ export function buildStatusPanel(params: {
   network?: {
     proxyMode: WorkBuddyProxyMode;
     hostProxyUrl: string | null;
+    envProxyUrl?: string | null;
   };
 }): PluginStatusPanel {
   const {
@@ -231,23 +232,75 @@ export function buildStatusPanel(params: {
   if (versionSummary) runtimeRows.push({ label: t("Version", "版本"), value: versionSummary, monospace: true });
   if (paths.nodePath) runtimeRows.push({ label: t("Node.js", "Node.js"), value: paths.nodePath, monospace: true });
   if (network) {
-    const mode = network.proxyMode;
-    let value: LocalizedText;
-    if (mode === "system") {
-      value = t(
-        "Not using BaoCode proxy (follow system / WorkBuddy settings)",
-        "不使用 BaoCode 代理（跟随系统 / WorkBuddy 设置）",
+    const { proxyMode, hostProxyUrl, envProxyUrl = null } = network;
+    const followRule = (): LocalizedText => {
+      if (hostProxyUrl) {
+        return t(
+          `Follow BaoCode proxy (${hostProxyUrl}; keeps loopback & existing NO_PROXY)`,
+          `跟随 BaoCode 代理（${hostProxyUrl}；保留本机与已有 NO_PROXY 例外）`,
+        );
+      }
+      if (envProxyUrl) {
+        return t(
+          `No BaoCode proxy; follows environment proxy (${envProxyUrl}; keeps loopback & existing NO_PROXY)`,
+          `无 BaoCode 代理，跟随环境代理（${envProxyUrl}；保留本机与已有 NO_PROXY 例外）`,
+        );
+      }
+      return t(
+        "No BaoCode or environment proxy configured (keeps loopback & existing NO_PROXY)",
+        "未配置 BaoCode 或环境代理（保留本机与已有 NO_PROXY 例外）",
       );
-    } else if (mode === "follow") {
-      value = network.hostProxyUrl
-        ? t(`Follow BaoCode proxy (${network.hostProxyUrl})`, `跟随 BaoCode 代理（${network.hostProxyUrl}）`)
-        : t("Follow system / WorkBuddy network settings", "跟随系统 / WorkBuddy 网络设置");
+    };
+    if (proxyMode === "system") {
+      runtimeRows.push(
+        {
+          label: t("Network", "网络"),
+          value: t("Do not use BaoCode proxy · Configured rules", "不使用 BaoCode 代理 · 配置规则"),
+        },
+        {
+          label: t("Official domestic", "官方国内服务"),
+          value: t(
+            "Proxy env vars cleared (credits & check-in direct; system proxy not guaranteed)",
+            "已清除代理环境变量（积分与签到直连；不承诺自动使用系统代理）",
+          ),
+        },
+        {
+          label: t("Other services", "其他服务"),
+          value: t(
+            "Proxy env vars cleared (handled by runtime/CLI; system proxy not guaranteed)",
+            "已清除代理环境变量（由运行环境/CLI 自行处理；不承诺自动使用系统代理）",
+          ),
+        },
+      );
+    } else if (proxyMode === "follow") {
+      const rule = followRule();
+      runtimeRows.push(
+        {
+          label: t("Network", "网络"),
+          value: t("Follow BaoCode · Configured rules", "跟随 BaoCode · 配置规则"),
+        },
+        { label: t("Official domestic", "官方国内服务"), value: rule },
+        { label: t("Other services", "其他服务"), value: rule },
+      );
     } else {
-      value = network.hostProxyUrl
-        ? t(`WorkBuddy domestic direct · others follow BaoCode proxy (${network.hostProxyUrl})`, `WorkBuddy 国内直连 · 其余跟随 BaoCode 代理（${network.hostProxyUrl}）`)
-        : t("Follow system / WorkBuddy network settings (domestic domains bypassed)", "跟随系统 / WorkBuddy 网络设置（国内域名已加直连白名单）");
+      runtimeRows.push(
+        {
+          label: t("Network", "网络"),
+          value: t("Smart routing (Recommended) · Configured rules", "智能分流（推荐）· 配置规则"),
+        },
+        {
+          label: t("Official domestic", "官方国内服务"),
+          value: t(
+            "Added to NO_PROXY (credits & check-in direct; keeps loopback & existing NO_PROXY)",
+            "已加 NO_PROXY（积分与签到直连；保留本机与已有 NO_PROXY 例外）",
+          ),
+        },
+        {
+          label: t("Other services", "其他服务"),
+          value: followRule(),
+        },
+      );
     }
-    runtimeRows.push({ label: t("Network", "网络"), value });
   }
 
   const cards: PluginStatusCard[] = [{

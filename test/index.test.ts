@@ -3,6 +3,7 @@ import { findExecutable, type KernelHostContext, type KernelSessionContext, type
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
+import * as https from "node:https";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -855,8 +856,12 @@ describe("workbuddy status panel and health checks", () => {
     expect(getEditionRow(desktopPanel)).toBeUndefined();
   });
 
-  test("reports configured proxy behavior without claiming the whole connection is direct", () => {
-    const getNetworkRow = (network: { proxyMode: WorkBuddyProxyMode; hostProxyUrl: string | null }) => {
+  test("reports configured proxy rules distinctly for official domestic and other services without misleading claims", () => {
+    const getRuntimeRow = (
+      network: { proxyMode: WorkBuddyProxyMode; hostProxyUrl: string | null; envProxyUrl?: string | null },
+      en: string,
+      zh: string,
+    ) => {
       const panel = buildStatusPanel({
         paths: basePaths,
         account,
@@ -868,24 +873,62 @@ describe("workbuddy status panel and health checks", () => {
       const runtimeCard = panel.cards.find((c) => c.id === "runtime");
       return runtimeCard?.rows.find((r) => {
         const lbl = r.label as { en?: string; zh?: string };
-        return lbl.en === "Network" && lbl.zh === "网络";
-      });
+        return lbl.en === en && lbl.zh === zh;
+      })?.value as { en: string; zh: string } | undefined;
     };
 
-    const proxy = "http://127.0.0.1:7890";
-    for (const hostProxyUrl of [null, proxy]) {
-      const system = JSON.stringify(getNetworkRow({ proxyMode: "system", hostProxyUrl })?.value);
-      expect(system).toMatch(/system.*WorkBuddy/i);
-      expect(system).not.toMatch(/\bdirect\b|直连|127\.0\.0\.1/);
+    const hostProxy = "http://127.0.0.1:7890";
+    const envProxy = "http://127.0.0.1:8899";
+
+    // system: never promises system proxy, never leaks host/env proxy URL, notes credits/check-in direct.
+    for (const [hostProxyUrl, envProxyUrl] of [[null, null], [hostProxy, envProxy]] as const) {
+      const mode = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Network", "网络")!;
+      const domestic = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Official domestic", "官方国内服务")!;
+      const other = getRuntimeRow({ proxyMode: "system", hostProxyUrl, envProxyUrl }, "Other services", "其他服务")!;
+      expect(mode.zh).toContain("不使用 BaoCode 代理");
+      expect(mode.zh).toContain("配置规则");
+      expect(mode.en).toContain("Do not use BaoCode proxy");
+      expect(mode.en).toContain("Configured rules");
+      expect(domestic.zh).toContain("积分与签到直连");
+      expect(domestic.zh).toContain("不承诺自动使用系统代理");
+      expect(domestic.en).toMatch(/credits & check-in direct.*not guaranteed/i);
+      expect(other.zh).toContain("不承诺自动使用系统代理");
+      expect(JSON.stringify([mode, domestic, other])).not.toMatch(/127\.0\.0\.1|7890|8899/);
     }
-    const asText = (proxyMode: WorkBuddyProxyMode, hostProxyUrl: string | null) =>
-      JSON.stringify(getNetworkRow({ proxyMode, hostProxyUrl })?.value);
-    expect(asText("follow", proxy)).toContain(proxy);
-    expect(asText("follow", null)).toMatch(/system.*WorkBuddy/i);
-    expect(asText("follow", null)).not.toMatch(/\bdirect\b|直连/);
-    expect(asText("bypass-workbuddy", proxy)).toMatch(/domestic.*others.*BaoCode/i);
-    expect(asText("bypass-workbuddy", proxy)).toContain(proxy);
-    expect(asText("bypass-workbuddy", null)).toMatch(/system.*WorkBuddy.*domestic/i);
+
+    // follow: distinguishes host proxy vs env proxy vs no proxy, preserves NO_PROXY/loopback.
+    expect(getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Network", "网络")).toMatchObject({
+      en: expect.stringContaining("Follow BaoCode"),
+      zh: expect.stringContaining("跟随 BaoCode"),
+    });
+    const followHost = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: hostProxy, envProxyUrl: envProxy }, "Other services", "其他服务")!;
+    expect(followHost.zh).toContain(`BaoCode 代理（${hostProxy}`);
+    expect(followHost.zh).not.toContain(envProxy);
+    expect(followHost.zh).toContain("NO_PROXY");
+    const followEnv = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: envProxy }, "Official domestic", "官方国内服务")!;
+    expect(followEnv.zh).toContain(`环境代理（${envProxy}`);
+    expect(followEnv.en).toMatch(/No BaoCode proxy.*environment proxy.*NO_PROXY/i);
+    const followNone = getRuntimeRow({ proxyMode: "follow", hostProxyUrl: null, envProxyUrl: null }, "Official domestic", "官方国内服务")!;
+    expect(followNone.zh).toContain("未配置 BaoCode 或环境代理");
+    expect(followNone.zh).not.toContain("直连");
+    expect(followNone.en).not.toMatch(/\bdirect\b/i);
+
+    // bypass-workbuddy: domestic in NO_PROXY + credits/check-in direct, others reflect actual proxy source.
+    const smartMode = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Network", "网络")!;
+    expect(smartMode.zh).toContain("智能分流（推荐）");
+    expect(smartMode.en).toContain("Smart routing (Recommended)");
+    const smartDomestic = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null }, "Official domestic", "官方国内服务")!;
+    expect(smartDomestic.zh).toContain("NO_PROXY");
+    expect(smartDomestic.zh).toContain("积分与签到直连");
+    expect(smartDomestic.en).toMatch(/NO_PROXY.*credits & check-in direct/i);
+    const smartOtherHost = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: hostProxy }, "Other services", "其他服务")!;
+    expect(smartOtherHost.zh).toContain(`BaoCode 代理（${hostProxy}`);
+    const smartOtherEnv = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null, envProxyUrl: envProxy }, "Other services", "其他服务")!;
+    expect(smartOtherEnv.zh).toContain(`环境代理（${envProxy}`);
+    const smartOtherNone = getRuntimeRow({ proxyMode: "bypass-workbuddy", hostProxyUrl: null, envProxyUrl: null }, "Other services", "其他服务")!;
+    expect(smartOtherNone.zh).toContain("未配置 BaoCode 或环境代理");
+    expect(smartOtherNone.zh).not.toContain("直连");
+    expect(smartOtherNone.en).not.toMatch(/\bdirect\b/i);
   });
 });
 
@@ -1288,6 +1331,11 @@ describe("workbuddy kernel manifest and lifecycle", () => {
       type: "enum",
       enum: ["bypass-workbuddy", "system", "follow"],
       default: "bypass-workbuddy",
+      enumLabels: {
+        "bypass-workbuddy": { en: "Smart routing (Recommended)", zh: "智能分流（推荐）" },
+        follow: { en: "Follow BaoCode", zh: "跟随 BaoCode" },
+        system: { en: "Do not use BaoCode proxy", zh: "不使用 BaoCode 代理" },
+      },
     });
 
     let openedUrl: string | null = null;
@@ -1484,6 +1532,7 @@ function stubCli(scenario = "auto", backend: "desktop" | "cli" = "desktop") {
       LOCALAPPDATA: root,
       ...(process.env.SystemRoot && { SystemRoot: process.env.SystemRoot }),
     } as Record<string, string | undefined>,
+    proxyEnv: undefined as Record<string, string | undefined> | undefined,
     locale: "en",
     pluginDataDir,
     log: (_level: string, message: string) => { logs.push(message); },
@@ -1926,10 +1975,19 @@ describe("WorkBuddy managed account integration", () => {
   test("read-only Credits, model rates and competing automatic and manual check-ins use only the selected browser profile", async () => {
     const cli = stubCli("panel-auth");
     const ctx = cli.hostContext;
+    // Route billing through the explicit loopback dummy proxy so both pre- and post-5576664
+    // billing implementations hit the fetch stub while guarding https.request against any direct call.
+    cli.host.config.proxyMode = "follow";
+    cli.host.proxyEnv = { HTTPS_PROXY: "http://127.0.0.1:9" };
     const endpoints: string[] = [];
+    const directCalls: string[] = [];
     const gate = deferred<void>();
     let wait = false;
     let checked = false;
+    const httpsSpy = spyOn(https, "request").mockImplementation((..._args: unknown[]) => {
+      directCalls.push("https.request");
+      throw new Error("unexpected direct https.request");
+    });
     const stub = spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
       const endpoint = new URL(String(url)).pathname.split("/").at(-1)!;
       endpoints.push(endpoint);
@@ -1985,12 +2043,14 @@ describe("WorkBuddy managed account integration", () => {
       expect((await cli.action(`checkin:${accountId}`)).ok).toBe(false);
       expect(card("checkin")).toBeUndefined();
       expect(endpoints).toHaveLength(5);
+      expect(directCalls).toEqual([]);
       expect(readFileSync(authFile, "utf8")).toBe(before);
       expect(JSON.stringify([cli.quotas, cli.accounts, cli.statuses, cli.logs])).not.toMatch(/fixture-.*-secret/);
     } finally {
       gate.resolve();
       await workbuddyKernel.shutdown!();
       stub.mockRestore();
+      httpsSpy.mockRestore();
     }
   }, 15_000);
 
@@ -2407,6 +2467,10 @@ describe("WorkBuddySession stream-json state machine", () => {
     const cli = stubCli("auto", "cli");
     const ctx = cli.hostContext;
     const fetched: string[] = [];
+    const httpsSpy = spyOn(https, "request").mockImplementation((..._args: unknown[]) => {
+      fetched.push("https.request");
+      throw new Error("unexpected direct https.request");
+    });
     const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       fetched.push(String(input));
       return Response.json({ code: 0, data: { Response: { Data: { Accounts: [] } } } });
@@ -2445,6 +2509,7 @@ describe("WorkBuddySession stream-json state machine", () => {
       expect(fetched).toEqual([]);
     } finally {
       fetchSpy.mockRestore();
+      httpsSpy.mockRestore();
     }
   });
 

@@ -119,15 +119,16 @@
 
 ### 网络代理模式（`proxyMode`）
 
-在 **插件 → WorkBuddy** 的 **网络代理模式** 中切换以下三种模式：
+聊天、插件发起的登录、模型刷新与积分签到共用同一 `proxyMode` 配置规则（状态面板「本地运行环境」卡片中展示的是已配置规则，而非实时探测结果）：
 
-| 模式 | UI 文案 | 行为说明 |
-| --- | --- | --- |
-| `bypass-workbuddy`（默认推荐） | **WorkBuddy 国内直连 · 其余跟随 BaoCode 代理（推荐）** | 保留 BaoCode 代理，并将 `localhost`、`127.0.0.1`、`::1`、`workbuddy.cn`、`codebuddy.cn`、`copilot.tencent.com`、`tencentbuddy.com`、`galileotelemetry.tencent.com` 合并进 `NO_PROXY` / `no_proxy`，使官方国内域名直连，海外 BYOK 模型与命令行工具继续走代理。 |
-| `system` | **不使用 BaoCode 代理（跟随系统 / WorkBuddy 设置）** | 清除 BaoCode 代理及常见代理环境变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`SOCKS_PROXY`、`SOCKS5_PROXY`、`NO_PROXY` 等），由系统代理或 WorkBuddy 自身设置接管。 |
-| `follow` | **跟随 BaoCode 代理（本机连接保持直连）** | 保留 BaoCode 代理与已有直连规则，仅追加 `localhost`、`127.0.0.1`、`::1` 以保持本机 BaoCode MCP 连接直连。 |
+| 模式 | UI 文案 | 官方国内服务 | 其他服务 |
+| --- | --- | --- | --- |
+| `bypass-workbuddy`（默认推荐） | **智能分流（推荐）** | 将 `workbuddy.cn`、`codebuddy.cn`、`copilot.tencent.com`、`tencentbuddy.com`、`galileotelemetry.tencent.com` 加入 `NO_PROXY` / `no_proxy`（国内积分与签到直连，保留本机与已有 `NO_PROXY` 例外） | 跟随 BaoCode 代理（无 BaoCode 代理时跟随环境代理；均未配置时不额外添加代理），保留本机与已有 `NO_PROXY` 例外 |
+| `follow` | **跟随 BaoCode** | 跟随 BaoCode 代理或环境代理，保留本机（`localhost`、`127.0.0.1`、`::1`）与已有 `NO_PROXY` 例外 | 同上 |
+| `system` | **不使用 BaoCode 代理** | 清除 BaoCode 及常见代理环境变量（积分与签到直连；不承诺自动使用系统代理） | 清除 BaoCode 及常见代理环境变量，由运行环境 / CLI 自行处理（不承诺自动使用系统代理） |
 
 - **兼容旧配置**：仍兼容旧版 `bypassProxy` 字段（`bypassProxy: false` 映射为 `follow`，`bypassProxy: true` 映射为 `system`）。
+- **状态面板地址脱敏**：展示代理地址时仅输出脱敏后的协议与主机端口（不含用户名/密码）；`system` 模式不展示宿主代理地址。
 - **打开桌面端**：在卡片点击 **打开 WorkBuddy** 启动桌面端时，始终会清除 BaoCode 的代理环境变量。
 
 ### 协议与账号安全
@@ -152,7 +153,7 @@
 | WorkBuddy 应用路径 | `appPath` | `string` | 留空（自动检测） | 指定桌面端安装目录（如 `C:\Program Files\WorkBuddy`）、`versions/<ver>`、macOS `.app`、可执行文件、`cli` 目录或 `bin/codebuddy`。 |
 | 数据目录 | `configDir` | `string` | `~/.workbuddy` 或 `~/.codebuddy` | `models.json`、离线模型元数据与内置运行时的来源目录（绝不是插件保存私有账号的目录）。 |
 | Node.js 路径 | `nodePath` | `string` | 留空（自动检测） | 手动指定 Node.js 可执行文件；桌面端优先用自带 Node 再用系统 Node，独立 CLI 的 JS 入口默认使用系统 Node。 |
-| 网络代理模式 | `proxyMode` | `enum` | `bypass-workbuddy` | 可选 `bypass-workbuddy`（WorkBuddy 国内直连 · 其余跟随 BaoCode 代理）、`system`（不使用 BaoCode 代理）或 `follow`（跟随 BaoCode 代理）。 |
+| 网络代理模式 | `proxyMode` | `enum` | `bypass-workbuddy` | 可选 `bypass-workbuddy`（智能分流（推荐））、`follow`（跟随 BaoCode）或 `system`（不使用 BaoCode 代理）。 |
 | 仅暴露 BaoCode 的 MCP 服务 | `strictMcpConfig` | `boolean` | `true` | 开启时透传 `--strict-mcp-config`，屏蔽桌面端自带插件 MCP，仅暴露 BaoCode 提供的 MCP 服务。 |
 | 额外 CLI 参数 | `extraArgs` | `string` | 留空 | 在 BaoCode 会话中传给 CLI 的额外参数，禁止覆盖受管账号、设置来源或会话恢复参数。 |
 

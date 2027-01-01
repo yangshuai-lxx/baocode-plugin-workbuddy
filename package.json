@@ -236,21 +236,21 @@
           "zh": "网络代理模式"
         },
         "description": {
-          "en": "Choose how WorkBuddy CLI handles BaoCode's proxy. By default, WorkBuddy official domestic domains bypass the proxy while BYOK custom models and shell tools follow BaoCode's proxy.",
-          "zh": "选择 WorkBuddy CLI 如何处理 BaoCode 代理。默认仅对 WorkBuddy 官方国内域名直连，BYOK 自定义模型与命令行工具继续跟随 BaoCode 代理。"
+          "en": "Configured proxy rule for chat, plugin sign-in, model refresh, and credits/check-in. Smart routing adds official domestic domains to NO_PROXY (keeping loopback and existing NO_PROXY entries) so domestic credits/check-in go direct while other services follow the proxy. Selecting Do not use BaoCode proxy clears proxy env vars (credits/check-in go direct; system proxy is not guaranteed).",
+          "zh": "聊天、插件发起的登录、模型刷新与积分签到的配置规则。智能分流仅将官方国内域名加入 NO_PROXY（保留本机与已有 NO_PROXY 例外），国内积分签到直连，其余服务跟随代理；不使用 BaoCode 代理会清除代理环境变量（积分签到直连，不承诺自动使用系统代理）。"
         },
         "enumLabels": {
           "bypass-workbuddy": {
-            "en": "WorkBuddy domestic direct · others follow BaoCode proxy (Recommended)",
-            "zh": "WorkBuddy 国内直连 · 其余跟随 BaoCode 代理（推荐）"
-          },
-          "system": {
-            "en": "Do not use BaoCode proxy (follow system / WorkBuddy)",
-            "zh": "不使用 BaoCode 代理（跟随系统 / WorkBuddy 设置）"
+            "en": "Smart routing (Recommended)",
+            "zh": "智能分流（推荐）"
           },
           "follow": {
-            "en": "Follow BaoCode proxy (local connections bypass it)",
-            "zh": "跟随 BaoCode 代理（本机连接保持直连）"
+            "en": "Follow BaoCode",
+            "zh": "跟随 BaoCode"
+          },
+          "system": {
+            "en": "Do not use BaoCode proxy",
+            "zh": "不使用 BaoCode 代理"
           }
         }
       },

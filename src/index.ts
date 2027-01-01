@@ -26,6 +26,7 @@ import { Rewards } from "./rewards.ts";
 import {
   clearWindowsRegistryCache,
   clearWorkBuddyCliFlagsCache,
+  describeEnvProxyUrl,
   describeHostProxyUrl,
   detectWorkBuddyCliFlags,
   getCachedWorkBuddyCliFlags,
@@ -222,7 +223,11 @@ function buildCurrentStatus(ctx: KernelHostContext, source = current(ctx)): Plug
     defaultModel: resolvePreferredDefaultModel(ctx, models, currentModelId),
     mode: resolveRuntimeMode(ctx.config),
     cliEdition: resolveCliEdition(ctx.config),
-    network: { proxyMode: resolveProxyMode(ctx.config), hostProxyUrl: describeHostProxyUrl(ctx.proxyEnv) },
+    network: {
+      proxyMode: resolveProxyMode(ctx.config),
+      hostProxyUrl: describeHostProxyUrl(ctx.proxyEnv),
+      envProxyUrl: describeEnvProxyUrl(ctx.env),
+    },
     credits: {
       remaining: quota?.remaining ?? null,
       groups: quota?.groups ?? [],
