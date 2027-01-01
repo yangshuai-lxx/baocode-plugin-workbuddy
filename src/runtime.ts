@@ -2235,6 +2235,29 @@ export function resolvePreferredDefaultModel(
   return models[0]?.id ?? currentModelId ?? null;
 }
 
+function formatModelCreditsLabel(credits: string): string {
+  const trimmed = credits.trim();
+  const prefixMatch = /^x(\d+(?:\.\d+)?)$/i.exec(trimmed);
+  return prefixMatch ? `${prefixMatch[1]}x` : trimmed;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function labelAlreadyHasCredits(
+  label: string,
+  rawCredits: string,
+  displayCredits: string,
+): boolean {
+  const candidates = new Set([rawCredits.trim(), displayCredits.trim()].filter(Boolean));
+  for (const candidate of candidates) {
+    const pattern = new RegExp(`(?<![\\w.])${escapeRegExp(candidate)}(?![\\w.])`, "i");
+    if (pattern.test(label)) return true;
+  }
+  return false;
+}
+
 export function toModelListResult(
   models: readonly WorkBuddyModelInfo[],
   account?: string | null,
@@ -2264,10 +2287,16 @@ export function toModelListResult(
       descParts.push(m.description);
     }
     const alreadyTaggedFree = /(\(免费\)|（免费）|\(free\))/i.test(m.label);
-    const displayLabel =
+    let displayLabel =
       !m.isCustom && m.isFree && !alreadyTaggedFree
         ? `${m.label}${isZh ? " (免费)" : " (Free)"}`
         : m.label;
+    if (!m.isCustom && m.credits?.trim()) {
+      const displayCredits = formatModelCreditsLabel(m.credits);
+      if (displayCredits && !labelAlreadyHasCredits(displayLabel, m.credits, displayCredits)) {
+        displayLabel = `${displayLabel} · ${displayCredits}`;
+      }
+    }
     options.push({
       id: m.id,
       label: displayLabel,

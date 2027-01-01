@@ -218,17 +218,58 @@ describe("workbuddy plugin runtime helpers", () => {
     ]);
 
     const zhList = toModelListResult(merged, null, "zh");
+    expect(zhList.models.find((m) => m.id === "custom-local:deepseek-v4.1-flash")?.label).toBe(
+      "deepseek-v4.1-flash",
+    );
     expect(zhList.models.find((m) => m.id === "hy4.1-flash")?.label).toBe(
-      "Hy4.1 flash (免费)",
+      "Hy4.1 flash (免费) · 0.00x",
     );
     expect(zhList.models.find((m) => m.id === "hy4.1-flash-paid")?.label).toBe(
-      "Hy4.1 flash",
+      "Hy4.1 flash · 0.03x",
     );
+    expect(zhList.models.find((m) => m.id === "hy4std")?.label).toBe(
+      "Hy4 · 0.29x",
+    );
+    expect(zhList.models.find((m) => m.id === "deepseek-v4.1-flash")?.label).toBe(
+      "DeepSeek-V4.1-Flash · 0.11x",
+    );
+    expect(merged.find((m) => m.id === "hy4std")?.label).toBe("Hy4");
 
     const enList = toModelListResult(merged, null, "en");
     expect(enList.models.find((m) => m.id === "hy4.1-flash")?.label).toBe(
-      "Hy4.1 flash (Free)",
+      "Hy4.1 flash (Free) · 0.00x",
     );
+    expect(enList.models.find((m) => m.id === "hy4.1-flash-paid")?.label).toBe(
+      "Hy4.1 flash · 0.03x",
+    );
+    expect(enList.models.find((m) => m.id === "hy4std")?.label).toBe(
+      "Hy4 · 0.29x",
+    );
+  });
+
+  test("does not duplicate credits in display labels and leaves custom or unrated models unchanged", () => {
+    const models: WorkBuddyModelInfo[] = [
+      { id: "m-prefixed", label: "Alpha (x0.29)", isCustom: false, credits: "x0.29", supportedEfforts: [] },
+      { id: "m-suffixed", label: "Beta · 0.29x", isCustom: false, credits: "x0.29", supportedEfforts: [] },
+      { id: "m-boundary", label: "Gamma 10.29x", isCustom: false, credits: "x0.29", supportedEfforts: [] },
+      { id: "m-raw", label: "Delta", isCustom: false, credits: "0.5 credits", supportedEfforts: [] },
+      { id: "m-none", label: "Epsilon", isCustom: false, supportedEfforts: [] },
+      { id: "m-free-none", label: "Zeta", isCustom: false, isFree: true, supportedEfforts: [] },
+      { id: "custom-local:x", label: "My Custom", isCustom: true, credits: "x0.99", supportedEfforts: [] },
+    ];
+    const zh = toModelListResult(models, null, "zh");
+    const en = toModelListResult(models, null, "en");
+    const labelOf = (res: ModelListResult, id: string) => res.models.find((m) => m.id === id)?.label;
+
+    expect(labelOf(zh, "m-prefixed")).toBe("Alpha (x0.29)");
+    expect(labelOf(zh, "m-suffixed")).toBe("Beta · 0.29x");
+    expect(labelOf(zh, "m-boundary")).toBe("Gamma 10.29x · 0.29x");
+    expect(labelOf(zh, "m-raw")).toBe("Delta · 0.5 credits");
+    expect(labelOf(zh, "m-none")).toBe("Epsilon");
+    expect(labelOf(zh, "m-free-none")).toBe("Zeta (免费)");
+    expect(labelOf(en, "m-free-none")).toBe("Zeta (Free)");
+    expect(labelOf(zh, "custom-local:x")).toBe("My Custom");
+    expect(models.find((m) => m.id === "m-boundary")?.label).toBe("Gamma 10.29x");
   });
 
   test("expands home paths on both POSIX and Windows separators", () => {
