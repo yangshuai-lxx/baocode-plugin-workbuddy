@@ -10,51 +10,51 @@ import type { KernelHostContext } from "@baocode/kernel-sdk";
 import { BillingError, fetchCheckinStatus, fetchCredits, performCheckin, type BillingTarget } from "../src/billing.ts";
 import { resolveAuthBillingHost } from "../src/runtime.ts";
 
-// Dummy self-signed EC P-256 fixtures for local loopback TLS tests only (2027-2046).
+// Dummy self-signed EC P-256 fixtures for local loopback TLS tests only (2024-2049).
 // CN=workbuddy-loopback-test.invalid, SAN=www.workbuddy.cn,www.codebuddy.cn,www.codebuddy.ai
 const TEST_TRUSTED_CERT = {
   key: [
     "-----BEGIN PRIVATE KEY-----",
-    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpEg0xayHCE4t7Vum",
-    "99dLhdNoeLt7lZeBcAeidALnQIihRANCAARMsr1qR84k6NjLmaxrFTYODJB0QMXJ",
-    "gPht1MC20WuEJmSLk2DAUWIjMuSg6xCQLRyJHyRp2O7FFq5ijrdyNX+4",
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcgZ+odKWLCxUNNnk",
+    "tergacwTWCO28b6fL+5gvjBjMmmhRANCAAT37CaP6XUWCW0GqLOSEd7gKoiRrKFf",
+    "CjeIEoM0YAL2lNWS/ljUlSrkCmy9H0Kkfn106Xr7EeXoD4LG8y8rB594",
     "-----END PRIVATE KEY-----",
   ].join("\n"),
   cert: [
     "-----BEGIN CERTIFICATE-----",
-    "MIIByTCCAW+gAwIBAgIUVBVPbD8x3leavv4ojvm+WUQQLMcwCgYIKoZIzj0EAwIw",
+    "MIIByTCCAW+gAwIBAgIUb9DTfRyrhJ1QOL4Qf7UJvBHIT2kwCgYIKoZIzj0EAwIw",
     "KjEoMCYGA1UEAwwfd29ya2J1ZGR5LWxvb3BiYWNrLXRlc3QuaW52YWxpZDAeFw0y",
-    "NzAxMDExMDM1NTVaFw00NjEyMjcxMDM1NTVaMCoxKDAmBgNVBAMMH3dvcmtidWRk",
+    "NDAxMDEwMDAwMDBaFw00OTEyMzEyMzU5NTlaMCoxKDAmBgNVBAMMH3dvcmtidWRk",
     "eS1sb29wYmFjay10ZXN0LmludmFsaWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC",
-    "AARMsr1qR84k6NjLmaxrFTYODJB0QMXJgPht1MC20WuEJmSLk2DAUWIjMuSg6xCQ",
-    "LRyJHyRp2O7FFq5ijrdyNX+4o3MwcTAPBgNVHRMBAf8EBTADAQH/MD8GA1UdEQQ4",
+    "AAT37CaP6XUWCW0GqLOSEd7gKoiRrKFfCjeIEoM0YAL2lNWS/ljUlSrkCmy9H0Kk",
+    "fn106Xr7EeXoD4LG8y8rB594o3MwcTAPBgNVHRMBAf8EBTADAQH/MD8GA1UdEQQ4",
     "MDaCEHd3dy53b3JrYnVkZHkuY26CEHd3dy5jb2RlYnVkZHkuY26CEHd3dy5jb2Rl",
-    "YnVkZHkuYWkwHQYDVR0OBBYEFK7oSX5kF9TqbTaWjyMM5Xflj43aMAoGCCqGSM49",
-    "BAMCA0gAMEUCIFuvAI8cqYTcgyB7xgmsw/FgEIMtsOO7QBi/z9kvjbDMAiEAz2Ov",
-    "kIx22J9EF4wCaXheaQVGS2n3/IHOk/8Zz8KjNvA=",
+    "YnVkZHkuYWkwHQYDVR0OBBYEFHWK3KwfBVb5kRTVxcms/3z9VF2xMAoGCCqGSM49",
+    "BAMCA0gAMEUCIHs3G++1lAwIXQssN3o1TVk1QShPofRwb5J7Mivb0B4eAiEA3HpT",
+    "FphgmcWrOwvchGHCizCM7jLSW/W28+ln6Y4Yu04=",
     "-----END CERTIFICATE-----",
   ].join("\n"),
 };
 const TEST_UNTRUSTED_CERT = {
   key: [
     "-----BEGIN PRIVATE KEY-----",
-    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgam395ZaEAsvBZPmI",
-    "qt6zFdq22Hm66HIr6Xp8MBZF5LahRANCAATmgmLGHSgUGJCO3TAmEQIZShu68TrJ",
-    "d24wmUlA970UmOD3TBB8+p1NdH6p1pRNF5Vcgfrl8NaaxQA2bFoNjC5u",
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgw1oZzBSONuwz9Ra6",
+    "VqvYTXuYWGD/llERrcGiQEkEp1KhRANCAATaMzCpRGoEvgcmyovUFYXJ9te84uej",
+    "8WoWc1ASa3lYBRqfqnhq8ZZgoSre9qZWls4y/6RStQniIoxP9sUITLb6",
     "-----END PRIVATE KEY-----",
   ].join("\n"),
   cert: [
     "-----BEGIN CERTIFICATE-----",
-    "MIIByDCCAW+gAwIBAgIUHjzyBxzfXj8ByZR3d8JVmQw0gqswCgYIKoZIzj0EAwIw",
+    "MIIByTCCAW+gAwIBAgIUVR7Yy5djFzUlwjZ3acABmDYLBhMwCgYIKoZIzj0EAwIw",
     "KjEoMCYGA1UEAwwfd29ya2J1ZGR5LWxvb3BiYWNrLXRlc3QuaW52YWxpZDAeFw0y",
-    "NzAxMDExMDM1NTVaFw00NjEyMjcxMDM1NTVaMCoxKDAmBgNVBAMMH3dvcmtidWRk",
+    "NDAxMDEwMDAwMDBaFw00OTEyMzEyMzU5NTlaMCoxKDAmBgNVBAMMH3dvcmtidWRk",
     "eS1sb29wYmFjay10ZXN0LmludmFsaWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC",
-    "AATmgmLGHSgUGJCO3TAmEQIZShu68TrJd24wmUlA970UmOD3TBB8+p1NdH6p1pRN",
-    "F5Vcgfrl8NaaxQA2bFoNjC5uo3MwcTAPBgNVHRMBAf8EBTADAQH/MD8GA1UdEQQ4",
+    "AATaMzCpRGoEvgcmyovUFYXJ9te84uej8WoWc1ASa3lYBRqfqnhq8ZZgoSre9qZW",
+    "ls4y/6RStQniIoxP9sUITLb6o3MwcTAPBgNVHRMBAf8EBTADAQH/MD8GA1UdEQQ4",
     "MDaCEHd3dy53b3JrYnVkZHkuY26CEHd3dy5jb2RlYnVkZHkuY26CEHd3dy5jb2Rl",
-    "YnVkZHkuYWkwHQYDVR0OBBYEFPhnMM1SSrj6hdHf4CYHNI46s3WZMAoGCCqGSM49",
-    "BAMCA0cAMEQCIAcSEjGWpwcj7tspgr2A/pkIwH5JRhyiP2DmrLnsoG61AiBpZxQ2",
-    "zx68jYuqVoVZKfp2LKm1It5rJ4piXwMwMFk7yA==",
+    "YnVkZHkuYWkwHQYDVR0OBBYEFJtcRij8M5MAIQxvXAxaSMme9dESMAoGCCqGSM49",
+    "BAMCA0gAMEUCIQD8Fo1GUKNnuVQ35Q6uYNPwd7v0cQ59oSxTAOi2klazWQIgQ1tV",
+    "lWHFYjgWs9Vhw7s+vIlxVuEZojVUEzzjS4U7pdQ=",
     "-----END CERTIFICATE-----",
   ].join("\n"),
 };
@@ -212,6 +212,7 @@ async function runLoopbackChild() {
 
   // Redirect only the TCP destination to 127.0.0.1 while keeping real TLS SNI,
   // Host header, rejectUnauthorized: true, and empty NO_PROXY.
+  let onStallFirstChunk: (() => void) | null = null;
   const origRequest = https.request;
   const wrap = spyOn(https, "request").mockImplementation((...args: unknown[]) => {
     const [opts, cb] = args as [https.RequestOptions, ((res: http.IncomingMessage) => void) | undefined];
@@ -223,7 +224,30 @@ async function runLoopbackChild() {
       port: dest.port,
       servername: host,
       headers: { ...(opts.headers ?? {}), Host: host },
-    }, cb);
+    }, (res) => {
+      if (onStallFirstChunk) {
+        res.once("readable", () => {
+          const notify = onStallFirstChunk;
+          onStallFirstChunk = null;
+          notify?.();
+        });
+      }
+      cb?.(res);
+    });
+  });
+  const origFetch = globalThis.fetch;
+  const fetchWrap = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const res = await origFetch(input, init);
+    if (!onStallFirstChunk || !res.body) return res;
+    const notify = onStallFirstChunk;
+    onStallFirstChunk = null;
+    const [main, tap] = res.body.tee();
+    const reader = tap.getReader();
+    void reader.read().then(({ done }) => {
+      if (!done) notify();
+      return reader.cancel();
+    }).catch(() => {});
+    return new Response(main, { status: res.status, statusText: res.statusText, headers: res.headers });
   });
 
   const workDir = mkdtempSync(join(tmpdir(), "wb-loopback-"));
@@ -241,7 +265,14 @@ async function runLoopbackChild() {
       throw new Error(`${label}: expected ${code}, got ${err?.code ?? err}`);
     }
   };
-  const envSnapshot = () => JSON.stringify([process.env.HTTPS_PROXY, process.env.HTTP_PROXY, process.env.ALL_PROXY, process.env.NO_PROXY]);
+  const envSnapshot = () => JSON.stringify([
+    process.env.HTTPS_PROXY,
+    process.env.HTTP_PROXY,
+    process.env.ALL_PROXY,
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED,
+  ]);
   const initialEnv = envSnapshot();
   const uncaught: string[] = [];
   process.on("uncaughtException", (e) => {
@@ -312,26 +343,31 @@ async function runLoopbackChild() {
     mode = "stall";
     for (const [label, c] of [["direct-cancel-body", directCtx], ["proxied-cancel-body", proxiedCtx]] as const) {
       const ac = new AbortController();
-      setTimeout(() => ac.abort(), 50);
+      let sawFirstChunk = false;
+      onStallFirstChunk = () => { sawFirstChunk = true; ac.abort(); };
       await expectCode(fetchCredits(c, desktop, ac.signal), "cancelled", label);
+      onStallFirstChunk = null;
+      if (!sawFirstChunk) throw new Error(`${label}: aborted before first body chunk`);
     }
     for (const [label, c] of [["direct-timeout-body", directCtx], ["proxied-timeout-body", proxiedCtx]] as const) {
       const ac = new AbortController();
-      const timer = spyOn(AbortSignal, "timeout").mockImplementation(() => {
-        setTimeout(() => ac.abort(), 50);
-        return ac.signal;
-      });
+      let sawFirstChunk = false;
+      onStallFirstChunk = () => { sawFirstChunk = true; ac.abort(); };
+      const timer = spyOn(AbortSignal, "timeout").mockReturnValue(ac.signal);
       try {
         await expectCode(fetchCredits(c, desktop), "timeout", label);
       } finally {
+        onStallFirstChunk = null;
         timer.mockRestore();
       }
+      if (!sawFirstChunk) throw new Error(`${label}: timed out before first body chunk`);
     }
 
     if (envSnapshot() !== initialEnv) throw new Error("process.env mutated");
     if (uncaught.length) throw new Error("uncaughtException: " + uncaught.join("; "));
     console.log(JSON.stringify({ ok: true, directServerHits: serverHits.slice(0, 8), proxyHits }));
   } finally {
+    fetchWrap.mockRestore();
     wrap.mockRestore();
     proxy.close();
     server.close();
@@ -689,18 +725,32 @@ describe("loopback proxy routing and TLS regressions", () => {
     const preloadPath = resolve(import.meta.dir, "./preload.ts");
     writeFileSync(caPath, TEST_TRUSTED_CERT.cert);
 
-    // Run in an isolated Bun process with proxy env vars populated before startup
-    // and NO_PROXY left empty. Neither direct nor proxied requests leave 127.0.0.1.
+    // Run in an isolated Bun process with all inherited proxy/TLS overrides stripped
+    // case-insensitively and NO_PROXY left empty so nothing can leak outside 127.0.0.1.
+    const blockedEnv = new Set([
+      "node_tls_reject_unauthorized",
+      "node_extra_ca_certs",
+      "node_use_env_proxy",
+      "node_options",
+      "ssl_cert_file",
+      "ssl_cert_dir",
+    ]);
+    const childEnv: Record<string, string | undefined> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      const lower = key.toLowerCase();
+      if (lower.endsWith("_proxy") || lower.includes("proxy") || blockedEnv.has(lower)) continue;
+      childEnv[key] = value;
+    }
+    Object.assign(childEnv, {
+      WB_LOOPBACK_CHILD: "1",
+      NODE_EXTRA_CA_CERTS: caPath,
+      HTTPS_PROXY: "http://127.0.0.1:1",
+      HTTP_PROXY: "http://127.0.0.1:1",
+      ALL_PROXY: "http://127.0.0.1:1",
+      NO_PROXY: "",
+    });
     const proc = Bun.spawn([process.execPath, "--preload", preloadPath, import.meta.path], {
-      env: {
-        ...process.env,
-        WB_LOOPBACK_CHILD: "1",
-        NODE_EXTRA_CA_CERTS: caPath,
-        HTTPS_PROXY: "http://127.0.0.1:1",
-        HTTP_PROXY: "http://127.0.0.1:1",
-        ALL_PROXY: "http://127.0.0.1:1",
-        NO_PROXY: "",
-      },
+      env: childEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
