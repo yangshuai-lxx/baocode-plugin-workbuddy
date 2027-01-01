@@ -2904,7 +2904,8 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
       getCachedCommands: () => [],
       getCachedModels: () => ["hy3", "wide"].map((id) => ({
         id, label: id, isCustom: false, supportedEfforts: [],
-        contextWindow: 400_000, defaultContextLength: 200_000, supportedContextLengths: [200_000, 400_000],
+        contextWindow: 500_000, defaultContextLength: id === "wide" ? 500_000 : 200_000,
+        supportedContextLengths: [200_000, 400_000, 500_000],
       })),
       getDefaultModel: () => "hy3",
     });
@@ -2978,6 +2979,40 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(next.args[next.args.indexOf("--model") + 1]).toBe("wide");
     expect(next.args[next.args.indexOf("--context-window") + 1]).toBe("400000");
     await finish(next, 1);
+  });
+
+  test("reports the new numeric threshold in the first idle context event", async () => {
+    const { cli, session, start, finish } = tieredSession("numeric-autocompact", "400000");
+    await finish(await start("before"), 0);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 400_000, autoCompactThreshold: 400_000 });
+    const before = cli.stream.length;
+    await session.rawControl("apply_flag_settings", { settings: { contextSize: "200000" } });
+    const event = cli.stream.slice(before).find((frame) => frame.subtype === "context_usage");
+    expect(event?.usage).toMatchObject({ maxTokens: 200_000, autoCompactThreshold: 200_000 });
+  });
+
+  test("updates the default window after a live model switch and keeps same-model CLI data", async () => {
+    const { cli, session, start } = tieredSession("context-flags");
+    const first = await start("before");
+    const change = session.rawControl("set_model", { model: "wide" });
+    const switchRequest = await cli.incoming(control("set_model"), first.pid);
+    cli.reply(switchRequest);
+    await change;
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 200_000 });
+    cli.deliver(first.pid, [resultFrame("old", { _meta: { "codebuddy.ai/contextWindow": 200_000 } })]);
+    await resultAt(cli.stream, 0);
+    expect(cli.stream.filter((f) => f.subtype === "context_usage").at(-1)?.usage.maxTokens).toBe(500_000);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 500_000 });
+    const second = await start("after");
+    expect(second.pid).toBe(first.pid);
+    cli.deliver(second.pid, [resultFrame("real", { _meta: { "codebuddy.ai/contextWindow": 480_000 } })]);
+    await resultAt(cli.stream, 1);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 480_000 });
+    const same = session.rawControl("set_model", { model: "wide" });
+    cli.reply(await cli.incoming((f) =>
+      control("set_model")(f) && f.request_id !== switchRequest.frame.request_id, first.pid));
+    await same;
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 480_000 });
   });
 
   test("passes --context-window and --autocompact auto on verified CLI, omits them on default, and keeps active turns uninterrupted", async () => {

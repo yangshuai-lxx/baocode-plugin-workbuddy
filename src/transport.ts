@@ -207,6 +207,7 @@ interface ActiveTurn {
   finished: boolean;
   rawMessage: Record<string, unknown>;
   sent: boolean;
+  sentModel?: string | null;
   hasEmittedOutput: boolean;
   retriedWithoutResume: boolean;
   briefDelta: string | null;
@@ -953,16 +954,16 @@ export class WorkBuddySession implements KernelSession {
         const nextModel = this.followDefaultModel
           ? this.opts.getDefaultModel()
           : raw;
+        const modelChanged = this.model !== nextModel;
         this.model = nextModel;
-        if (!this.activeTurn) {
+        const restart = this.child && this.contextArgsChanged();
+        if (restart && !this.activeTurn) this.stopChild();
+        if (modelChanged && !this.activeTurn) {
           this.syncContextWindowFromModels(true);
           this.emitContextUsage(true);
         }
+        if (restart) return {};
         const targetChild = this.child;
-        if (targetChild && this.contextArgsChanged()) {
-          if (!this.activeTurn) this.stopChild();
-          return {};
-        }
         if (targetChild && this.childInitialized && this.childHasTurn && nextModel) {
           try {
             await this.sendControlToChild("set_model", { model: nextModel });
@@ -1028,6 +1029,7 @@ export class WorkBuddySession implements KernelSession {
       case "apply_flag_settings": {
         const settings = asRecord(request.settings);
         let shouldStopIdleChild = false;
+        let contextChanged = false;
         if (Object.prototype.hasOwnProperty.call(settings, "effortLevel")) {
           const rawEffort = settings.effortLevel;
           if (rawEffort === null || typeof rawEffort === "string") {
@@ -1049,10 +1051,7 @@ export class WorkBuddySession implements KernelSession {
               this.selectedContextTokens = nextTokens;
               this.legacyAutocompactTokens = null;
               this.childCheckedContext = false;
-              if (!this.activeTurn) {
-                this.syncContextWindowFromModels(true);
-                this.emitContextUsage(true);
-              }
+              contextChanged = true;
             }
             if (this.child && !this.activeTurn && this.contextArgsChanged()) {
               shouldStopIdleChild = true;
@@ -1061,6 +1060,10 @@ export class WorkBuddySession implements KernelSession {
         }
         if (shouldStopIdleChild && this.child && !this.activeTurn) {
           this.stopChild();
+        }
+        if (contextChanged && !this.activeTurn) {
+          this.syncContextWindowFromModels(true);
+          this.emitContextUsage(true);
         }
         return {};
       }
@@ -1542,6 +1545,12 @@ export class WorkBuddySession implements KernelSession {
 
     turn.resolveDone();
     this.refreshRuntimeConfig();
+    // A live set_model keeps the child, but the final usage frame still
+    // describes the model that received this turn.
+    if (this.child && turn.sent && turn.sentModel !== this.model && this.childAppliedModel === this.model) {
+      this.syncContextWindowFromModels(true);
+      this.emitContextUsage(true);
+    }
     this.scheduleIdleShutdown();
     this.pumpQueue();
   }
@@ -2148,6 +2157,7 @@ export class WorkBuddySession implements KernelSession {
       turn.briefDelta,
     );
     this.childHasTurn = true;
+    turn.sentModel = this.childAppliedModel;
     turn.sent = true;
     if (!this.writeChildLine({ type: "user", message: { role: "user", content } })) {
       this.stopChild();
