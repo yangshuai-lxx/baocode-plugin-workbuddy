@@ -1,4 +1,5 @@
 import { lstatSync, readFileSync } from "node:fs";
+import * as https from "node:https";
 import type { KernelHostContext } from "@baocode/kernel-sdk";
 import {
   buildLaunchBaseEnv,
@@ -112,14 +113,14 @@ function credentials(ctx: KernelHostContext, target: BillingTarget) {
   return { host: resolved.host, uid, tenant, token };
 }
 
-function billingProxy(ctx: KernelHostContext, host: string): string {
-  if (resolveProxyMode(ctx.config) === "system") return "";
+function billingProxy(ctx: KernelHostContext, host: string): string | null {
+  if (resolveProxyMode(ctx.config) === "system") return null;
   const env = buildLaunchBaseEnv(ctx);
   const excluded = env.NO_PROXY?.toLowerCase().split(",").some((entry) => {
     const domain = entry.trim().replace(/^\*?\./, "").replace(/:443$/, "");
     return domain === "*" || host === domain || host.endsWith(`.${domain}`);
   });
-  if (excluded) return "";
+  if (excluded) return null;
   const proxyEnv = (ctx as KernelHostContext & { proxyEnv?: typeof env }).proxyEnv;
   for (const source of [proxyEnv, env]) {
     if (!source) continue;
@@ -129,7 +130,118 @@ function billingProxy(ctx: KernelHostContext, host: string): string {
       if (value) return value.includes("://") ? value : `http://${value}`;
     }
   }
-  return "";
+  return null;
+}
+
+const REQUEST_BODY = "{}";
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+interface BillingResponse {
+  status: number;
+  redirected: boolean;
+  contentLength: string | null;
+  body: AsyncIterable<Uint8Array | string> | null;
+  discard(): void;
+}
+
+// Bun 1.4.x ignores fetch({ proxy: "" / null / false }) when HTTPS_PROXY is
+// set in process.env, so direct requests use node:https per request instead.
+function sendDirect(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<BillingResponse> {
+  const parsed = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        protocol: "https:",
+        hostname: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "POST",
+        agent: false,
+        rejectUnauthorized: true,
+        signal,
+        headers: { ...headers, "Content-Length": String(Buffer.byteLength(REQUEST_BODY)) },
+      },
+      (res) => {
+        // Keep an error listener attached across the headers -> body handoff
+        // and forward any early error when iteration begins.
+        let earlyError: unknown = null;
+        res.on("error", (err) => { earlyError ??= err; });
+        const status = res.statusCode ?? 0;
+        const body: AsyncIterable<Uint8Array | string> = {
+          async *[Symbol.asyncIterator]() {
+            if (earlyError) throw earlyError;
+            for await (const chunk of res) yield chunk;
+            if (res.complete === false) throw new Error("Incomplete response");
+          },
+        };
+        resolve({
+          status,
+          redirected: status >= 300 && status < 400,
+          contentLength: res.headers?.["content-length"] ?? null,
+          body,
+          discard: () => { res.destroy(); req.destroy(); },
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(REQUEST_BODY);
+  });
+}
+
+async function sendProxied(
+  ctx: KernelHostContext,
+  url: string,
+  proxy: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<BillingResponse> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      body: REQUEST_BODY,
+      redirect: "error",
+      signal,
+      proxy,
+      tls: { rejectUnauthorized: true },
+      headers,
+    } as RequestInit & { proxy: string; tls: { rejectUnauthorized: boolean } });
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === "UnexpectedRedirect") {
+      throw new BillingError(ctx, "rejected");
+    }
+    throw error;
+  }
+  return {
+    status: res.status,
+    redirected: res.redirected,
+    contentLength: res.headers.get("content-length"),
+    body: res.body,
+    discard: () => { res.body?.cancel().catch(() => {}); },
+  };
+}
+
+async function readJsonLimited(ctx: KernelHostContext, res: BillingResponse): Promise<unknown> {
+  const length = Number(res.contentLength?.trim());
+  if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) {
+    throw new BillingError(ctx, "invalid-response");
+  }
+  if (!res.body) throw new BillingError(ctx, "invalid-response");
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    const buf = typeof chunk === "string"
+      ? Buffer.from(chunk)
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    total += buf.length;
+    if (total > MAX_RESPONSE_BYTES) throw new BillingError(ctx, "invalid-response");
+    chunks.push(buf);
+  }
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
 }
 
 type Endpoint = "get-user-resource" | "checkin-activity-status" | "daily-checkin";
@@ -138,19 +250,20 @@ async function request(ctx: KernelHostContext, session: ReturnType<typeof creden
   const { host, uid, tenant, token } = session;
   const timeout = AbortSignal.timeout(12_000);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  let res: BillingResponse | null = null;
   try {
     combined.throwIfAborted();
-    const options = {
-      method: "POST", body: "{}", redirect: "error" as const, signal: combined,
-      proxy: billingProxy(ctx, host), tls: { rejectUnauthorized: true },
-      headers: {
-        Accept: "application/json", "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`, "X-User-Id": uid, "X-Domain": host, "X-Product": "SaaS",
-        "User-Agent": "BaoCode-WorkBuddy",
-        ...(tenant ? { "X-Enterprise-Id": tenant, "X-Tenant-Id": tenant } : {}),
-      },
+    const headers: Record<string, string> = {
+      Accept: "application/json", "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`, "X-User-Id": uid, "X-Domain": host, "X-Product": "SaaS",
+      "User-Agent": "BaoCode-WorkBuddy",
+      ...(tenant ? { "X-Enterprise-Id": tenant, "X-Tenant-Id": tenant } : {}),
     };
-    const res = await fetch(`https://${host}/v2/billing/meter/${endpoint}`, options);
+    const url = `https://${host}/v2/billing/meter/${endpoint}`;
+    const proxy = billingProxy(ctx, host);
+    res = proxy === null
+      ? await sendDirect(url, headers, combined)
+      : await sendProxied(ctx, url, proxy, headers, combined);
     combined.throwIfAborted();
     if (res.status === 401 || res.status === 403) throw new BillingError(ctx, "signed-out");
     if (res.status === 404 && endpoint !== "get-user-resource") return { active: false } as Fields;
@@ -158,7 +271,7 @@ async function request(ctx: KernelHostContext, session: ReturnType<typeof creden
     if (res.redirected || (res.status !== 200 && !(submit && (res.status === 400 || res.status === 409)))) {
       throw new BillingError(ctx, "rejected");
     }
-    const body = fields(await res.json());
+    const body = fields(await readJsonLimited(ctx, res));
     combined.throwIfAborted();
     const code = numeric(body.code ?? body.error_code);
     const already = /^(?:(?:今日|今天)?已签到(?:过)?|重复签到|already checked[ -]in(?: today)?)[。.!！]?$/i;
@@ -174,6 +287,8 @@ async function request(ctx: KernelHostContext, session: ReturnType<typeof creden
     if (timeout.aborted) throw new BillingError(ctx, "timeout");
     if (error instanceof BillingError) throw error;
     throw new BillingError(ctx, error instanceof SyntaxError ? "invalid-response" : "network");
+  } finally {
+    res?.discard();
   }
 }
 
