@@ -2599,7 +2599,6 @@ export async function detectWorkBuddyCliFlags(
       child.stdin.on("error", () => {});
       child.stdin.end();
     } catch {
-      cliFlagsCache.set(key, none);
       resolveFlags(none);
       return;
     }
@@ -2632,7 +2631,7 @@ export async function detectWorkBuddyCliFlags(
 
     child.stdout.on("data", append);
     child.stderr.on("data", append);
-    child.on("error", () => finish(none, true));
+    child.on("error", () => finish(none, false));
     child.once("close", (code) => {
       const parsed = parseCliSupportedFlags(output);
       const definitive = code === 0 || parsed.contextWindow || parsed.autocompact;

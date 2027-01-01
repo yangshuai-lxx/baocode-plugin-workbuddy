@@ -589,6 +589,7 @@ export class WorkBuddySession implements KernelSession {
   private childAppliedModel: string | null = null;
   private childAppliedMode: string | null = null;
   private childStartedWithEffort: string | null = null;
+  private childCheckedContext = false;
   private childStartedWithContextWindowArg: number | null = null;
   private childStartedWithAutocompactArg: string | null = null;
   private childStartedWithRuntimeSig: string | null = null;
@@ -692,24 +693,15 @@ export class WorkBuddySession implements KernelSession {
     }
     if (this.selectedContextTokens !== null) {
       const effective = this.resolveEffectiveContextTokens(modelInfo);
-      if (effective === null) {
+      if (effective === null || !cliFlags.contextWindow) {
         return { contextWindowArg: null, autocompactArg: null };
       }
-      if (cliFlags.contextWindow) {
-        return {
-          contextWindowArg: effective,
-          autocompactArg: cliFlags.autocompact
-            ? (cliFlags.autocompactAuto ? "auto" : String(effective))
-            : null,
-        };
-      }
-      if (cliFlags.autocompact) {
-        return {
-          contextWindowArg: null,
-          autocompactArg: String(effective),
-        };
-      }
-      return { contextWindowArg: null, autocompactArg: null };
+      return {
+        contextWindowArg: effective,
+        autocompactArg: cliFlags.autocompact
+          ? (cliFlags.autocompactAuto ? "auto" : String(effective))
+          : null,
+      };
     }
     if (this.legacyAutocompactTokens !== null && cliFlags.autocompact) {
       return {
@@ -718,6 +710,19 @@ export class WorkBuddySession implements KernelSession {
       };
     }
     return { contextWindowArg: null, autocompactArg: null };
+  }
+
+  private contextArgsChanged(model = this.model): boolean {
+    // The CLI binds --context-window to the model named at launch.
+    if (this.childStartedWithContextWindowArg !== null && this.childAppliedModel !== model) return true;
+    const flags = this.resolveCachedCliFlags();
+    const info = this.resolveModelInfo(model);
+    // A default session may never have probed. Allow one attempt per selection
+    // so a failed --help can't loop in sendTurnToChild or retry on every turn.
+    if (!flags && !this.childCheckedContext && this.resolveEffectiveContextTokens(info) !== null) return true;
+    const desired = this.computeDesiredContextArgs(flags, info);
+    return this.childStartedWithContextWindowArg !== desired.contextWindowArg ||
+      this.childStartedWithAutocompactArg !== desired.autocompactArg;
   }
 
   private syncContextWindowFromModels(forceReset = false): void {
@@ -953,15 +958,9 @@ export class WorkBuddySession implements KernelSession {
           this.syncContextWindowFromModels(true);
           this.emitContextUsage(true);
         }
-        const desiredContext = this.computeDesiredContextArgs();
-        const contextChanged =
-          this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
-          this.childStartedWithAutocompactArg !== desiredContext.autocompactArg;
         const targetChild = this.child;
-        if (contextChanged) {
-          if (targetChild && !this.activeTurn) {
-            this.stopChild();
-          }
+        if (targetChild && this.contextArgsChanged()) {
+          if (!this.activeTurn) this.stopChild();
           return {};
         }
         if (targetChild && this.childInitialized && this.childHasTurn && nextModel) {
@@ -1049,18 +1048,13 @@ export class WorkBuddySession implements KernelSession {
             if (nextTokens !== this.selectedContextTokens || this.legacyAutocompactTokens !== null) {
               this.selectedContextTokens = nextTokens;
               this.legacyAutocompactTokens = null;
+              this.childCheckedContext = false;
               if (!this.activeTurn) {
                 this.syncContextWindowFromModels(true);
                 this.emitContextUsage(true);
               }
             }
-            const desiredContext = this.computeDesiredContextArgs();
-            if (
-              this.child &&
-              !this.activeTurn &&
-              (this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
-                this.childStartedWithAutocompactArg !== desiredContext.autocompactArg)
-            ) {
+            if (this.child && !this.activeTurn && this.contextArgsChanged()) {
               shouldStopIdleChild = true;
             }
           }
@@ -1682,36 +1676,25 @@ export class WorkBuddySession implements KernelSession {
     return this.model;
   }
 
-  private needsChildRestart(): boolean {
-    if (!this.child) return false;
-    const currentSig = buildRuntimeConfigSignature(this.ctx.host, this.childStartedBackend);
+  private modelOrContextChanged(): boolean {
     const desiredModel = this.resolveDesiredModel();
-    const desiredContext = this.computeDesiredContextArgs(
-      this.resolveCachedCliFlags(),
-      this.resolveModelInfo(desiredModel),
-    );
+    return this.childAppliedModel !== desiredModel || this.contextArgsChanged(desiredModel);
+  }
+
+  private needsChildRestart(modelOrContextChanged?: boolean): boolean {
+    if (!this.child) return false;
     return (
-      this.childAppliedModel !== desiredModel ||
+      (modelOrContextChanged ?? this.modelOrContextChanged()) ||
       this.childAppliedMode !== this.mode ||
       this.childStartedWithEffort !== this.effort ||
-      this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
-      this.childStartedWithAutocompactArg !== desiredContext.autocompactArg ||
-      this.childStartedWithRuntimeSig !== currentSig
+      this.childStartedWithRuntimeSig !== buildRuntimeConfigSignature(this.ctx.host, this.childStartedBackend)
     );
   }
 
   refreshRuntimeConfig(): void {
     if (this.closed || !this.child || this.isBusy) return;
-    const desiredModel = this.resolveDesiredModel();
-    const desiredContext = this.computeDesiredContextArgs(
-      this.resolveCachedCliFlags(),
-      this.resolveModelInfo(desiredModel),
-    );
-    const contextOrModelChanged =
-      this.childAppliedModel !== desiredModel ||
-      this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
-      this.childStartedWithAutocompactArg !== desiredContext.autocompactArg;
-    if (this.needsChildRestart()) {
+    const contextOrModelChanged = this.modelOrContextChanged();
+    if (this.needsChildRestart(contextOrModelChanged)) {
       this.stopChild();
       if (contextOrModelChanged) {
         this.syncContextWindowFromModels(true);
@@ -1952,6 +1935,7 @@ export class WorkBuddySession implements KernelSession {
     this.childAppliedModel = activeModel;
     this.childAppliedMode = spawnMode;
     this.childStartedWithEffort = spawnEffort;
+    this.childCheckedContext = cliFlags !== null;
     this.childStartedWithContextWindowArg = desiredContext.contextWindowArg;
     this.childStartedWithAutocompactArg = desiredContext.autocompactArg;
     this.childStartedWithRuntimeSig = runtimeSig;

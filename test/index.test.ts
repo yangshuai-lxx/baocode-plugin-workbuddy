@@ -1415,6 +1415,7 @@ log({kind:'spawn', args, home: process.env.HOME, authFile, configDir: process.en
   proxy: process.env.HTTPS_PROXY ?? null, noProxy: process.env.NO_PROXY ?? null, disableProductCache: process.env.CODEBUDDY_DISABLE_PRODUCT_CACHE ?? null});
 
 if (args.includes('--help')) {
+  if (scenario === 'help-error') process.exit(1);
   if (scenario === 'context-flags' || scenario === 'panel-auth-context') {
     process.stdout.write('  --context-window <auto|default|max|tokens>\n  --autocompact <auto|tokens>\n');
   } else if (scenario === 'autocompact-only') {
@@ -1455,6 +1456,8 @@ if (args.includes('--help')) {
       send({type:'control_response', response:{request_id: frame.request_id, subtype:'success', response:{
         rawModels:signedIn() ? [{id:'live-fixture', name:'Live model', credits:'x0.5'}] : [],
       }}});
+    } else if (frame.type === 'control_request' && frame.request.subtype === 'set_model' && args.includes('--context-window')) {
+      send({type:'control_response', response:{request_id: frame.request_id, subtype:'success', response:{}}});
     } else if (frame.type === 'control_request' && frame.request.subtype === 'initialize') {
       if (scenario === 'expired-init' && args.includes('--resume')) {
         send({type:'control_response', response:{request_id: frame.request_id, subtype:'error', error:'Expired session'}});
@@ -2868,11 +2871,19 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
       autocompact: true,
       autocompactAuto: true,
     });
+    expect(parseCliSupportedFlags("--autocompact=<auto|tokens>")).toEqual({
+      contextWindow: false,
+      autocompact: true,
+      autocompactAuto: true,
+    });
 
     clearWorkBuddyCliFlagsCache();
     const modern = stubCli("context-flags", "cli");
     const modernPaths = resolveWorkBuddyPaths(modern.hostContext);
     expect(getCachedWorkBuddyCliFlags(modernPaths)).toBeNull();
+    const missingNode = { ...modernPaths, nodePath: join(modern.root, "missing-node.exe") };
+    await detectWorkBuddyCliFlags(modern.hostContext, missingNode);
+    expect(getCachedWorkBuddyCliFlags(missingNode)).toBeNull();
     const first = await detectWorkBuddyCliFlags(modern.hostContext, modernPaths);
     const second = await detectWorkBuddyCliFlags(modern.hostContext, modernPaths);
     expect(first).toEqual({ contextWindow: true, autocompact: true, autocompactAuto: true });
@@ -2885,6 +2896,88 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(legacyFlags).toEqual({ contextWindow: false, autocompact: false, autocompactAuto: false });
     expect(legacy.launches().filter((l) => l.args.includes("--help"))).toHaveLength(1);
     clearWorkBuddyCliFlagsCache();
+  });
+
+  function tieredSession(scenario: string, context?: string) {
+    const cli = stubCli(scenario, "cli");
+    const session = new WorkBuddySession(cli.sessionContext(context ? { settings: { context } } : {}), {
+      getCachedCommands: () => [],
+      getCachedModels: () => ["hy3", "wide"].map((id) => ({
+        id, label: id, isCustom: false, supportedEfforts: [],
+        contextWindow: 400_000, defaultContextLength: 200_000, supportedContextLengths: [200_000, 400_000],
+      })),
+      getDefaultModel: () => "hy3",
+    });
+    testSessions.add(session);
+    const start = async (text: string) => {
+      session.rawMessage(userFrame(text));
+      const { pid } = await cli.incoming(promptIs(text));
+      return cli.launches().find((l) => l.pid === pid)!;
+    };
+    const finish = async (launch: Launch, index: number) => {
+      cli.deliver(launch.pid, [resultFrame("ok")]);
+      expect((await resultAt(cli.stream, index)).result).toBe("ok");
+    };
+    return { cli, session, start, finish };
+  }
+
+  test.each(["idle", "active"])("probes once after selecting a tier on an %s default session", async (state) => {
+    const { cli, session, start, finish } = tieredSession("context-flags");
+    const first = await start("default");
+    expect(cli.launches()).toHaveLength(1);
+    expect(first.args).not.toContain("--context-window");
+    if (state === "idle") await finish(first, 0);
+    await session.rawControl("apply_flag_settings", { settings: { contextSize: "400000" } });
+    if (state === "active") await finish(first, 0);
+    const second = await start("selected");
+    expect(second.pid).not.toBe(first.pid);
+    expect(second.args[second.args.indexOf("--context-window") + 1]).toBe("400000");
+    expect(second.args[second.args.indexOf("--autocompact") + 1]).toBe("auto");
+    expect(cli.launches().filter((l) => l.args.includes("--help"))).toHaveLength(1);
+    await finish(second, 1);
+  });
+
+  test("keeps chatting after a failed probe and retries on a new selection", async () => {
+    const { cli, session, start, finish } = tieredSession("help-error");
+    await finish(await start("default"), 0);
+    await session.rawControl("apply_flag_settings", { settings: { contextSize: "400000" } });
+    const fallback = await start("fallback");
+    expect(fallback.args).not.toContain("--context-window");
+    expect(fallback.args).not.toContain("--autocompact");
+    await finish(fallback, 1);
+    const again = await start("again");
+    expect(again.pid).toBe(fallback.pid);
+    await finish(again, 2);
+    expect(cli.launches().filter((l) => l.args.includes("--help"))).toHaveLength(1);
+    expect(getCachedWorkBuddyCliFlags(resolveWorkBuddyPaths(cli.hostContext))).toBeNull();
+    cli.host.env.WB_TEST_SCENARIO = "context-flags";
+    await session.rawControl("apply_flag_settings", { settings: { contextSize: "200000" } });
+    const recovered = await start("recovered");
+    expect(recovered.args[recovered.args.indexOf("--context-window") + 1]).toBe("200000");
+    expect(cli.launches().filter((l) => l.args.includes("--help"))).toHaveLength(2);
+    await finish(recovered, 3);
+  });
+
+  test("does not turn an explicit window into a legacy compression threshold", async () => {
+    const { session, start, finish } = tieredSession("autocompact-only", "400000");
+    const launch = await start("legacy");
+    expect(launch.args).not.toContain("--context-window");
+    expect(launch.args).not.toContain("--autocompact");
+    expect(await session.rawControl("get_settings", {})).toMatchObject({ applied: { contextSize: null } });
+    await finish(launch, 0);
+  });
+
+  test("rebinds the same window to a different model after the active turn", async () => {
+    const { session, start, finish } = tieredSession("context-flags", "400000");
+    const first = await start("before");
+    expect(first.args[first.args.indexOf("--model") + 1]).toBe("hy3");
+    await session.rawControl("set_model", { model: "wide" });
+    await finish(first, 0);
+    const next = await start("after");
+    expect(next.pid).not.toBe(first.pid);
+    expect(next.args[next.args.indexOf("--model") + 1]).toBe("wide");
+    expect(next.args[next.args.indexOf("--context-window") + 1]).toBe("400000");
+    await finish(next, 1);
   });
 
   test("passes --context-window and --autocompact auto on verified CLI, omits them on default, and keeps active turns uninterrupted", async () => {
