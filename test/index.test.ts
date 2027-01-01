@@ -254,18 +254,33 @@ describe("workbuddy plugin runtime helpers", () => {
 
   test("does not duplicate credits in display labels and leaves custom or unrated models unchanged", () => {
     const models: WorkBuddyModelInfo[] = [
+      { id: "m-unit", label: "Hy4", isCustom: false, credits: "x0.29 credits", description: "Standard", supportedEfforts: [] },
+      { id: "m-unit-free", label: "Hy4.1 flash", isCustom: false, isFree: true, credits: "x0.00 credits", supportedEfforts: [] },
+      { id: "m-suffix-unit", label: "Theta", isCustom: false, credits: "0.15x credit", supportedEfforts: [] },
+      { id: "m-unit-dup-prefix", label: "Iota (x0.29)", isCustom: false, credits: "x0.29 credits", supportedEfforts: [] },
+      { id: "m-unit-dup-suffix", label: "Kappa · 0.29x", isCustom: false, credits: "x0.29 credits", supportedEfforts: [] },
+      { id: "m-unit-dup-raw", label: "Lambda x0.29 credits", isCustom: false, credits: "x0.29 credits", supportedEfforts: [] },
       { id: "m-prefixed", label: "Alpha (x0.29)", isCustom: false, credits: "x0.29", supportedEfforts: [] },
       { id: "m-suffixed", label: "Beta · 0.29x", isCustom: false, credits: "x0.29", supportedEfforts: [] },
       { id: "m-boundary", label: "Gamma 10.29x", isCustom: false, credits: "x0.29", supportedEfforts: [] },
       { id: "m-raw", label: "Delta", isCustom: false, credits: "0.5 credits", supportedEfforts: [] },
       { id: "m-none", label: "Epsilon", isCustom: false, supportedEfforts: [] },
       { id: "m-free-none", label: "Zeta", isCustom: false, isFree: true, supportedEfforts: [] },
-      { id: "custom-local:x", label: "My Custom", isCustom: true, credits: "x0.99", supportedEfforts: [] },
+      { id: "custom-local:x", label: "My Custom", isCustom: true, credits: "x0.99 credits", supportedEfforts: [] },
     ];
     const zh = toModelListResult(models, null, "zh");
     const en = toModelListResult(models, null, "en");
-    const labelOf = (res: ModelListResult, id: string) => res.models.find((m) => m.id === id)?.label;
+    const optionOf = (res: ModelListResult, id: string) => res.models.find((m) => m.id === id);
+    const labelOf = (res: ModelListResult, id: string) => optionOf(res, id)?.label;
 
+    expect(labelOf(zh, "m-unit")).toBe("Hy4 · 0.29x");
+    expect(optionOf(zh, "m-unit")).toMatchObject({ id: "m-unit", description: "x0.29 credits · Standard" });
+    expect(labelOf(zh, "m-unit-free")).toBe("Hy4.1 flash (免费) · 0.00x");
+    expect(labelOf(en, "m-unit-free")).toBe("Hy4.1 flash (Free) · 0.00x");
+    expect(labelOf(zh, "m-suffix-unit")).toBe("Theta · 0.15x");
+    expect(labelOf(zh, "m-unit-dup-prefix")).toBe("Iota (x0.29)");
+    expect(labelOf(zh, "m-unit-dup-suffix")).toBe("Kappa · 0.29x");
+    expect(labelOf(zh, "m-unit-dup-raw")).toBe("Lambda x0.29 credits");
     expect(labelOf(zh, "m-prefixed")).toBe("Alpha (x0.29)");
     expect(labelOf(zh, "m-suffixed")).toBe("Beta · 0.29x");
     expect(labelOf(zh, "m-boundary")).toBe("Gamma 10.29x · 0.29x");
@@ -274,6 +289,7 @@ describe("workbuddy plugin runtime helpers", () => {
     expect(labelOf(zh, "m-free-none")).toBe("Zeta (免费)");
     expect(labelOf(en, "m-free-none")).toBe("Zeta (Free)");
     expect(labelOf(zh, "custom-local:x")).toBe("My Custom");
+    expect(models.find((m) => m.id === "m-unit")?.label).toBe("Hy4");
     expect(models.find((m) => m.id === "m-boundary")?.label).toBe("Gamma 10.29x");
   });
 

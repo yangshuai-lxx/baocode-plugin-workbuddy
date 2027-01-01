@@ -2309,10 +2309,15 @@ export function resolvePreferredDefaultModel(
   return models[0]?.id ?? currentModelId ?? null;
 }
 
-function formatModelCreditsLabel(credits: string): string {
+function parseCreditsMultiplier(credits: string): string | null {
   const trimmed = credits.trim();
-  const prefixMatch = /^x(\d+(?:\.\d+)?)$/i.exec(trimmed);
-  return prefixMatch ? `${prefixMatch[1]}x` : trimmed;
+  const match = /^(?:x(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)x)(?:\s+credits?)?$/i.exec(trimmed);
+  return match ? (match[1] ?? match[2]!) : null;
+}
+
+function formatModelCreditsLabel(credits: string): string {
+  const multiplier = parseCreditsMultiplier(credits);
+  return multiplier !== null ? `${multiplier}x` : credits.trim();
 }
 
 function escapeRegExp(text: string): string {
@@ -2324,8 +2329,14 @@ function labelAlreadyHasCredits(
   rawCredits: string,
   displayCredits: string,
 ): boolean {
-  const candidates = new Set([rawCredits.trim(), displayCredits.trim()].filter(Boolean));
+  const candidates = new Set([rawCredits.trim(), displayCredits.trim()]);
+  const multiplier = parseCreditsMultiplier(rawCredits);
+  if (multiplier !== null) {
+    candidates.add(`x${multiplier}`);
+    candidates.add(`${multiplier}x`);
+  }
   for (const candidate of candidates) {
+    if (!candidate) continue;
     const pattern = new RegExp(`(?<![\\w.])${escapeRegExp(candidate)}(?![\\w.])`, "i");
     if (pattern.test(label)) return true;
   }
