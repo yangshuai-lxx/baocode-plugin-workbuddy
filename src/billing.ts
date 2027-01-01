@@ -134,171 +134,65 @@ function billingProxy(ctx: KernelHostContext, host: string): string | null {
 }
 
 const REQUEST_BODY = "{}";
-const REQUEST_BODY_BYTES = Buffer.byteLength(REQUEST_BODY);
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 interface BillingResponse {
   status: number;
   redirected: boolean;
-  readJson(): Promise<unknown>;
+  contentLength: string | null;
+  body: AsyncIterable<Uint8Array | string> | null;
   discard(): void;
-}
-
-function isOversizedLength(raw: string | string[] | null | undefined): boolean {
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  if (!value) return false;
-  const length = Number(value.trim());
-  return Number.isFinite(length) && length > MAX_RESPONSE_BYTES;
 }
 
 // Bun 1.4.x ignores fetch({ proxy: "" / null / false }) when HTTPS_PROXY is
 // set in process.env, so direct requests use node:https per request instead.
-function directPost(
-  ctx: KernelHostContext,
+function sendDirect(
   url: string,
   headers: Record<string, string>,
   signal: AbortSignal,
 ): Promise<BillingResponse> {
+  const parsed = new URL(url);
   return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const parsed = new URL(url);
-    let settled = false;
-    let req: ReturnType<typeof https.request>;
-    const onAbort = () => {
-      req?.destroy(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
-      if (!settled) {
-        settled = true;
-        reject(signal.reason);
-      }
-    };
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      req = https.request(
-        {
-          protocol: "https:",
-          hostname: parsed.hostname,
-          port: parsed.port ? Number(parsed.port) : 443,
-          path: `${parsed.pathname}${parsed.search}`,
-          method: "POST",
-          agent: false,
-          rejectUnauthorized: true,
-          headers: { ...headers, "Content-Length": String(REQUEST_BODY_BYTES) },
-        },
-        (res) => {
-          // Guard the response stream immediately so mid-body resets or
-          // discarded bodies never surface as uncaught 'error' events.
-          let onError: ((err: unknown) => void) | null = null;
-          res.on("error", (err) => onError?.(err));
-          if (settled) {
-            res.destroy();
-            return;
-          }
-          settled = true;
-          cleanup();
-          const status = res.statusCode ?? 0;
-          let consumed = false;
-          const discard = () => {
-            if (consumed) return;
-            consumed = true;
-            res.destroy();
-            req.destroy();
-          };
-          const readJson = () =>
-            new Promise<unknown>((resolveBody, rejectBody) => {
-              if (signal.aborted) {
-                discard();
-                rejectBody(signal.reason);
-                return;
-              }
-              if (isOversizedLength(res.headers?.["content-length"])) {
-                discard();
-                rejectBody(new BillingError(ctx, "invalid-response"));
-                return;
-              }
-              let done = false;
-              let total = 0;
-              const chunks: Buffer[] = [];
-              const finish = (fn: () => void) => {
-                if (done) return;
-                done = true;
-                onError = null;
-                signal.removeEventListener("abort", onBodyAbort);
-                res.off("data", onData);
-                res.off("end", onEnd);
-                res.off("close", onClose);
-                fn();
-              };
-              const onBodyAbort = () => finish(() => {
-                discard();
-                rejectBody(signal.reason);
-              });
-              const onData = (chunk: Buffer | string) => {
-                const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-                total += buf.length;
-                if (total > MAX_RESPONSE_BYTES) {
-                  finish(() => {
-                    discard();
-                    rejectBody(new BillingError(ctx, "invalid-response"));
-                  });
-                  return;
-                }
-                chunks.push(buf);
-              };
-              const onEnd = () => finish(() => {
-                consumed = true;
-                try {
-                  resolveBody(JSON.parse(Buffer.concat(chunks, total).toString("utf8")));
-                } catch (err) {
-                  rejectBody(err);
-                }
-              });
-              const onClose = () => {
-                if (!res.complete) {
-                  finish(() => {
-                    discard();
-                    rejectBody(new Error("Incomplete response"));
-                  });
-                }
-              };
-              onError = (err) => finish(() => {
-                discard();
-                rejectBody(err);
-              });
-              signal.addEventListener("abort", onBodyAbort, { once: true });
-              res.on("data", onData);
-              res.on("end", onEnd);
-              res.on("close", onClose);
-              res.resume();
-            });
-          resolve({ status, redirected: status >= 300 && status < 400, readJson, discard });
-        },
-      );
-    } catch (err) {
-      cleanup();
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-      return;
-    }
-
-    req.on("error", (err) => {
-      cleanup();
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
+    const req = https.request(
+      {
+        protocol: "https:",
+        hostname: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "POST",
+        agent: false,
+        rejectUnauthorized: true,
+        signal,
+        headers: { ...headers, "Content-Length": String(Buffer.byteLength(REQUEST_BODY)) },
+      },
+      (res) => {
+        // Keep an error listener attached across the headers -> body handoff
+        // and forward any early error when iteration begins.
+        let earlyError: unknown = null;
+        res.on("error", (err) => { earlyError ??= err; });
+        const status = res.statusCode ?? 0;
+        const body: AsyncIterable<Uint8Array | string> = {
+          async *[Symbol.asyncIterator]() {
+            if (earlyError) throw earlyError;
+            for await (const chunk of res) yield chunk;
+            if (res.complete === false) throw new Error("Incomplete response");
+          },
+        };
+        resolve({
+          status,
+          redirected: status >= 300 && status < 400,
+          contentLength: res.headers?.["content-length"] ?? null,
+          body,
+          discard: () => { res.destroy(); req.destroy(); },
+        });
+      },
+    );
+    req.on("error", reject);
     req.end(REQUEST_BODY);
   });
 }
 
-async function proxiedPost(
+async function sendProxied(
   ctx: KernelHostContext,
   url: string,
   proxy: string,
@@ -322,59 +216,32 @@ async function proxiedPost(
     }
     throw error;
   }
+  return {
+    status: res.status,
+    redirected: res.redirected,
+    contentLength: res.headers.get("content-length"),
+    body: res.body,
+    discard: () => { res.body?.cancel().catch(() => {}); },
+  };
+}
 
-  let consumed = false;
-  const discard = () => {
-    if (consumed) return;
-    consumed = true;
-    res.body?.cancel().catch(() => {});
-  };
-  const readJson = async (): Promise<unknown> => {
-    signal.throwIfAborted();
-    if (isOversizedLength(res.headers.get("content-length"))) {
-      discard();
-      throw new BillingError(ctx, "invalid-response");
-    }
-    if (!res.body) {
-      const raw = await res.text();
-      consumed = true;
-      if (Buffer.byteLength(raw) > MAX_RESPONSE_BYTES) {
-        throw new BillingError(ctx, "invalid-response");
-      }
-      return JSON.parse(raw);
-    }
-    const reader = res.body.getReader();
-    let rejectAbort: ((reason?: unknown) => void) | null = null;
-    const abortPromise = new Promise<never>((_, reject) => {
-      rejectAbort = reject;
-    });
-    const onAbort = () => {
-      reader.cancel(signal.reason).catch(() => {});
-      rejectAbort?.(signal.reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      while (true) {
-        const { done, value } = await Promise.race([reader.read(), abortPromise]);
-        if (done) break;
-        total += value.byteLength;
-        if (total > MAX_RESPONSE_BYTES) {
-          consumed = true;
-          reader.cancel().catch(() => {});
-          throw new BillingError(ctx, "invalid-response");
-        }
-        chunks.push(value);
-      }
-      consumed = true;
-      return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-      reader.releaseLock();
-    }
-  };
-  return { status: res.status, redirected: res.redirected, readJson, discard };
+async function readJsonLimited(ctx: KernelHostContext, res: BillingResponse): Promise<unknown> {
+  const length = Number(res.contentLength?.trim());
+  if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) {
+    throw new BillingError(ctx, "invalid-response");
+  }
+  if (!res.body) throw new BillingError(ctx, "invalid-response");
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    const buf = typeof chunk === "string"
+      ? Buffer.from(chunk)
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    total += buf.length;
+    if (total > MAX_RESPONSE_BYTES) throw new BillingError(ctx, "invalid-response");
+    chunks.push(buf);
+  }
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
 }
 
 type Endpoint = "get-user-resource" | "checkin-activity-status" | "daily-checkin";
@@ -395,8 +262,8 @@ async function request(ctx: KernelHostContext, session: ReturnType<typeof creden
     const url = `https://${host}/v2/billing/meter/${endpoint}`;
     const proxy = billingProxy(ctx, host);
     res = proxy === null
-      ? await directPost(ctx, url, headers, combined)
-      : await proxiedPost(ctx, url, proxy, headers, combined);
+      ? await sendDirect(url, headers, combined)
+      : await sendProxied(ctx, url, proxy, headers, combined);
     combined.throwIfAborted();
     if (res.status === 401 || res.status === 403) throw new BillingError(ctx, "signed-out");
     if (res.status === 404 && endpoint !== "get-user-resource") return { active: false } as Fields;
@@ -404,7 +271,7 @@ async function request(ctx: KernelHostContext, session: ReturnType<typeof creden
     if (res.redirected || (res.status !== 200 && !(submit && (res.status === 400 || res.status === 409)))) {
       throw new BillingError(ctx, "rejected");
     }
-    const body = fields(await res.readJson());
+    const body = fields(await readJsonLimited(ctx, res));
     combined.throwIfAborted();
     const code = numeric(body.code ?? body.error_code);
     const already = /^(?:(?:今日|今天)?已签到(?:过)?|重复签到|already checked[ -]in(?: today)?)[。.!！]?$/i;
