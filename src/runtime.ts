@@ -188,6 +188,11 @@ export interface WorkBuddyAuthSummary {
   displayLabel: string | null;
 }
 
+export interface WorkBuddyCliFlags {
+  contextWindow: boolean;
+  autocompact: boolean;
+}
+
 export interface WorkBuddyModelInfo {
   id: string;
   label: string;
@@ -198,6 +203,8 @@ export interface WorkBuddyModelInfo {
   supportedEfforts: string[];
   defaultEffort?: string;
   contextWindow?: number;
+  defaultContextLength?: number;
+  supportedContextLengths?: number[];
   maxOutputTokens?: number;
   credits?: string;
 }
@@ -1846,14 +1853,55 @@ function parseEfforts(raw: unknown): {
   };
 }
 
-function parseContextWindow(raw: Record<string, unknown>): number | undefined {
+function parsePositiveIntegers(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const values = raw
+    .map((v) => asNumber(v))
+    .filter((v): v is number => v !== null)
+    .map((v) => Math.round(v))
+    .filter((v) => v > 0);
+  if (values.length === 0) return undefined;
+  return Array.from(new Set(values)).sort((a, b) => a - b);
+}
+
+function parseContextWindowMeta(raw: Record<string, unknown>): {
+  contextWindow?: number;
+  defaultContextLength?: number;
+  supportedContextLengths?: number[];
+} {
   const cw = asRecord(raw.contextWindow);
-  return (
-    asNumber(raw.maxInputTokens) ??
-    asNumber(cw.defaultLength) ??
-    asNumber(raw.maxAllowedSize) ??
-    undefined
-  );
+  const rawLimit = asNumber(raw.maxInputTokens) ?? asNumber(raw.maxAllowedSize);
+  const limit = rawLimit !== null ? Math.round(rawLimit) : undefined;
+  const rawDefault = asNumber(cw.defaultLength);
+  const defaultContextLength =
+    rawDefault !== null && (limit === undefined || Math.round(rawDefault) <= limit)
+      ? Math.round(rawDefault)
+      : undefined;
+  const rawSupported = parsePositiveIntegers(cw.supportedLengths);
+  const filteredSupported = rawSupported
+    ? rawSupported.filter((n) => limit === undefined || n <= limit)
+    : undefined;
+  const supportedContextLengths =
+    filteredSupported && filteredSupported.length > 0 ? filteredSupported : undefined;
+  const contextWindow =
+    limit ??
+    supportedContextLengths?.at(-1) ??
+    defaultContextLength ??
+    undefined;
+
+  return {
+    contextWindow,
+    defaultContextLength,
+    supportedContextLengths,
+  };
+}
+
+function formatContextTokens(tokens: number): string {
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
+  if (tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
 }
 
 /**
@@ -1883,6 +1931,7 @@ export function readCustomModels(configDir: string): WorkBuddyModelInfo[] {
 
     const name = asString(rec.name) ?? rawId;
     const { supportedEfforts, defaultEffort } = parseEfforts(rec.reasoning);
+    const cwMeta = parseContextWindowMeta(rec);
     out.push({
       id,
       label: name,
@@ -1891,7 +1940,7 @@ export function readCustomModels(configDir: string): WorkBuddyModelInfo[] {
       vendor: asString(rec.vendor) ?? "Custom",
       supportedEfforts,
       defaultEffort,
-      contextWindow: parseContextWindow(rec),
+      ...cwMeta,
       maxOutputTokens: asNumber(rec.maxOutputTokens) ?? undefined,
     });
   }
@@ -2015,6 +2064,7 @@ export function readSnapshotCatalog(
           asString(rec.descriptionEn) ??
           asString(rec.description) ??
           undefined;
+      const cwMeta = parseContextWindowMeta(rec);
       modelsById.set(id, {
         id,
         label: asString(rec.name) ?? id,
@@ -2023,7 +2073,7 @@ export function readSnapshotCatalog(
         vendor: asString(rec.vendor) ?? undefined,
         supportedEfforts,
         defaultEffort,
-        contextWindow: parseContextWindow(rec),
+        ...cwMeta,
         maxOutputTokens: asNumber(rec.maxOutputTokens) ?? undefined,
         credits: asString(rec.credits) ?? undefined,
       });
@@ -2107,6 +2157,23 @@ function normalizeCliRawModels(
         asString(rec.descriptionZh) ??
         meta?.description;
 
+    const cwMeta = parseContextWindowMeta(rec);
+    const hasOwnLimit = asNumber(rec.maxInputTokens) !== null || asNumber(rec.maxAllowedSize) !== null;
+    const mergedLimit = hasOwnLimit ? cwMeta.contextWindow : undefined;
+    const supportedBase = cwMeta.supportedContextLengths ?? meta?.supportedContextLengths;
+    const supportedContextLengths = supportedBase
+      ? supportedBase.filter((n) => mergedLimit === undefined || n <= mergedLimit)
+      : undefined;
+    const effectiveSupported =
+      supportedContextLengths && supportedContextLengths.length > 0
+        ? supportedContextLengths
+        : undefined;
+    const defaultBase = cwMeta.defaultContextLength ?? meta?.defaultContextLength;
+    const defaultContextLength =
+      defaultBase !== undefined && (mergedLimit === undefined || defaultBase <= mergedLimit)
+        ? defaultBase
+        : undefined;
+
     out.push({
       id,
       label: asString(rec.name) ?? meta?.label ?? id,
@@ -2118,7 +2185,9 @@ function normalizeCliRawModels(
           ? supportedEfforts
           : (meta?.supportedEfforts ?? []),
       defaultEffort: defaultEffort ?? meta?.defaultEffort,
-      contextWindow: parseContextWindow(rec) ?? meta?.contextWindow,
+      contextWindow: cwMeta.contextWindow ?? meta?.contextWindow,
+      defaultContextLength,
+      supportedContextLengths: effectiveSupported,
       maxOutputTokens: asNumber(rec.maxOutputTokens) ?? meta?.maxOutputTokens,
       credits: asString(rec.credits) ?? meta?.credits,
     });
@@ -2161,6 +2230,11 @@ export function mergeAndSortModels(
             ? existing.supportedEfforts
             : custom.supportedEfforts,
         contextWindow: existing.contextWindow ?? custom.contextWindow,
+        defaultContextLength: existing.defaultContextLength ?? custom.defaultContextLength,
+        supportedContextLengths:
+          existing.supportedContextLengths?.length
+            ? existing.supportedContextLengths
+            : custom.supportedContextLengths,
         maxOutputTokens: existing.maxOutputTokens ?? custom.maxOutputTokens,
       });
     }
@@ -2263,6 +2337,7 @@ export function toModelListResult(
   account?: string | null,
   locale = "en",
   backend?: WorkBuddyBackendKind | null,
+  opts?: { supportsContextWindow?: boolean },
 ): ModelListResult {
   const isZh = locale.toLowerCase().startsWith("zh");
   const customGroup = {
@@ -2275,6 +2350,8 @@ export function toModelListResult(
 
   const options: KernelOption[] = [];
   const effortsByModel: Record<string, KernelOption[]> = {};
+  const contextsByModel: Record<string, KernelOption[]> = {};
+  const exposeContexts = opts?.supportsContextWindow === true;
 
   for (const m of models) {
     const descParts: string[] = [];
@@ -2309,12 +2386,37 @@ export function toModelListResult(
         label: EFFORT_LABELS[effort] ?? effort[0]!.toUpperCase() + effort.slice(1),
       }));
     }
+    if (exposeContexts && m.supportedContextLengths && m.supportedContextLengths.length > 1) {
+      const upperLimit = m.contextWindow;
+      const lengths = [...new Set(m.supportedContextLengths)]
+        .filter((n) => Number.isFinite(n) && n > 0 && (upperLimit === undefined || n <= upperLimit))
+        .sort((a, b) => a - b);
+      if (lengths.length > 1) {
+        const defaultLen =
+          m.defaultContextLength && (upperLimit === undefined || m.defaultContextLength <= upperLimit)
+            ? m.defaultContextLength
+            : undefined;
+        const defaultLabel = defaultLen
+          ? (isZh ? `默认 (${formatContextTokens(defaultLen)})` : `Default (${formatContextTokens(defaultLen)})`)
+          : (isZh ? "默认" : "Default");
+        contextsByModel[m.id] = [
+          { id: "default", label: defaultLabel },
+          ...lengths.map((len) => ({
+            id: String(len),
+            label: formatContextTokens(len),
+          })),
+        ];
+      }
+    }
   }
 
   return {
     models: options,
     effortsByModel,
     defaultEfforts: [],
+    ...(exposeContexts && Object.keys(contextsByModel).length > 0
+      ? { contextsByModel, defaultContexts: [] }
+      : {}),
     account: account ?? null,
   };
 }
@@ -2339,6 +2441,121 @@ function terminateCliChild(child: ChildProcessWithoutNullStreams): void {
     forceTimer.unref?.();
     child.once("exit", () => clearTimeout(forceTimer));
   }
+}
+
+const CLI_FLAGS_TIMEOUT_MS = 5_000;
+const cliFlagsCache = new Map<string, WorkBuddyCliFlags>();
+const cliFlagsInflight = new Map<string, Promise<WorkBuddyCliFlags>>();
+
+export function parseCliSupportedFlags(helpOutput: string): WorkBuddyCliFlags {
+  return {
+    contextWindow: /(?:^|\s)--context-window(?:[\s=<]|$)/m.test(helpOutput),
+    autocompact: /(?:^|\s)--autocompact(?:[\s=<]|$)/m.test(helpOutput),
+  };
+}
+
+function cliFlagsCacheKey(paths: WorkBuddyPaths): string | null {
+  if (!hasResolvedCli(paths)) return null;
+  const target = paths.backend === "cli" ? paths.cliCommand : paths.cliEntry;
+  if (!target) return null;
+  let mtime = "";
+  try {
+    const st = statSync(target);
+    mtime = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    mtime = "";
+  }
+  return `${paths.backend}:${target}:${paths.cliVersion ?? ""}:${paths.nodePath ?? ""}:${mtime}`;
+}
+
+export function getCachedWorkBuddyCliFlags(paths: WorkBuddyPaths): WorkBuddyCliFlags | null {
+  const key = cliFlagsCacheKey(paths);
+  if (!key) return null;
+  return cliFlagsCache.get(key) ?? null;
+}
+
+export function clearWorkBuddyCliFlagsCache(): void {
+  cliFlagsCache.clear();
+  cliFlagsInflight.clear();
+}
+
+export async function detectWorkBuddyCliFlags(
+  ctx: Pick<KernelHostContext, "env"> & {
+    config?: Record<string, unknown>;
+    proxyEnv?: Record<string, string | undefined>;
+  },
+  paths: WorkBuddyPaths,
+  timeoutMs = CLI_FLAGS_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<WorkBuddyCliFlags> {
+  const none: WorkBuddyCliFlags = { contextWindow: false, autocompact: false };
+  const key = cliFlagsCacheKey(paths);
+  if (!key || signal?.aborted) return none;
+  const cached = cliFlagsCache.get(key);
+  if (cached) return cached;
+  const inflight = cliFlagsInflight.get(key);
+  if (inflight) return inflight;
+
+  const task = new Promise<WorkBuddyCliFlags>((resolveFlags) => {
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      const env = buildWorkBuddyEnv(ctx, paths);
+      const spawned = resolveCliSpawn(paths, ["--help"], env);
+      child = spawn(spawned.command, spawned.args, {
+        cwd: statKind(paths.configDir) === "dir" ? paths.configDir : homedir(),
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        windowsVerbatimArguments: spawned.windowsVerbatimArguments,
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end();
+    } catch {
+      cliFlagsCache.set(key, none);
+      resolveFlags(none);
+      return;
+    }
+
+    let finished = false;
+    let output = "";
+    const MAX_OUTPUT = 256 * 1024;
+    const append = (chunk: Buffer | string) => {
+      if (output.length >= MAX_OUTPUT) return;
+      output += chunk.toString();
+    };
+    const finish = (flags: WorkBuddyCliFlags, cache = true) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (cache) cliFlagsCache.set(key, flags);
+      resolveFlags(flags);
+    };
+    const onAbort = () => {
+      terminateCliChild(child);
+      finish(none, false);
+    };
+    const timer = setTimeout(() => {
+      terminateCliChild(child);
+      finish(none, false);
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.on("data", append);
+    child.stderr.on("data", append);
+    child.on("error", () => finish(none, true));
+    child.once("close", (code) => {
+      const parsed = parseCliSupportedFlags(output);
+      const definitive = code === 0 || parsed.contextWindow || parsed.autocompact;
+      finish(definitive ? parsed : none, definitive);
+    });
+  }).finally(() => {
+    cliFlagsInflight.delete(key);
+  });
+
+  cliFlagsInflight.set(key, task);
+  return task;
 }
 
 const CLI_CONTROL_ARGS = [

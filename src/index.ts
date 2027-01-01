@@ -25,7 +25,10 @@ import { prepareProfile, profileFor } from "./profiles.ts";
 import { Rewards } from "./rewards.ts";
 import {
   clearWindowsRegistryCache,
+  clearWorkBuddyCliFlagsCache,
   describeHostProxyUrl,
+  detectWorkBuddyCliFlags,
+  getCachedWorkBuddyCliFlags,
   hasResolvedCli,
   mergeAndSortModels,
   probeWorkBuddyCli,
@@ -39,6 +42,7 @@ import {
   stripProxyEnv,
   toModelListResult,
   WORKBUDDY_DOCS_URL,
+  type WorkBuddyCliFlags,
   type WorkBuddyModelInfo,
   type WorkBuddyPaths,
 } from "./runtime.ts";
@@ -50,7 +54,7 @@ import {
 } from "./transport.ts";
 
 export const WORKBUDDY_CAPABILITIES: readonly KernelCapability[] = [
-  "model", "mode", "permission", "effort", "commands", "context", "usage", "queue",
+  "model", "mode", "permission", "effort", "contextSize", "commands", "context", "usage", "queue",
   "watchEdits", "rewind", "rename", "images", "mcp", "subagents", "auxiliary",
   "auth", "accounts", "quota", "actions", "statusPanel", "claudeStream",
 ];
@@ -63,6 +67,7 @@ interface Catalog {
   models: WorkBuddyModelInfo[];
   commands: Array<{ name: string; description?: string }>;
   currentModelId: string | null;
+  cliFlags: WorkBuddyCliFlags | null;
   lastProbeAt: number;
   probe?: Promise<boolean>;
   controller?: AbortController;
@@ -113,14 +118,22 @@ function catalogFor(ctx: KernelHostContext, { base, slot }: Source): Catalog {
   const snap = local?.models.length ? local : readSnapshotFallbackModels(base.configDir, base.cliDir, ctx.locale);
   const catalog: Catalog = {
     models: mergeAndSortModels(custom, [], snap.meta, snap.paidLines, snap.models),
-    commands: [], currentModelId: null, lastProbeAt: 0,
+    commands: [], currentModelId: null, cliFlags: getCachedWorkBuddyCliFlags(base), lastProbeAt: 0,
   };
   catalogs.set(key, catalog);
   return catalog;
 }
 
 function modelList(ctx: KernelHostContext, source: Source): ModelListResult {
-  return toModelListResult(catalogFor(ctx, source).models, source.slot?.label ?? null, ctx.locale, source.base.backend);
+  const catalog = catalogFor(ctx, source);
+  const cliFlags = catalog.cliFlags ?? getCachedWorkBuddyCliFlags(source.base);
+  return toModelListResult(
+    catalog.models,
+    source.slot?.label ?? null,
+    ctx.locale,
+    source.base.backend,
+    { supportsContextWindow: cliFlags?.contextWindow === true },
+  );
 }
 
 function refreshFromCli(ctx: KernelHostContext, source: Source, force: boolean): Promise<boolean> {
@@ -134,8 +147,22 @@ function refreshFromCli(ctx: KernelHostContext, source: Source, force: boolean):
   catalog.probe = (async () => {
     const { host, paths } = await prepareProfile(ctx, slot, base);
     if (controller.signal.aborted) return false;
-    const probe = await probeWorkBuddyCli(host, paths, 15_000, controller.signal);
-    if (controller.signal.aborted || !probe.succeeded) return false;
+    const [probe, cliFlags] = await Promise.all([
+      probeWorkBuddyCli(host, paths, 15_000, controller.signal),
+      detectWorkBuddyCliFlags(host, paths, 5_000, controller.signal),
+    ]);
+    if (controller.signal.aborted) return false;
+    const prevFlags = catalog.cliFlags;
+    catalog.cliFlags = cliFlags;
+    const flagsChanged =
+      prevFlags?.contextWindow !== cliFlags.contextWindow ||
+      prevFlags?.autocompact !== cliFlags.autocompact;
+    if (!probe.succeeded) {
+      if (flagsChanged && source.store.current()?.id === slot?.id) {
+        ctx.reportModelsUpdated(modelList(ctx, source));
+      }
+      return false;
+    }
     if (!slot && !probe.signedIn && catalog.models.length && !probe.models.some(m => m.isCustom)) {
       // An anonymous desktop probe can only see its bundled static catalog.
       // Keep the locally seeded offline catalog when it has more recent models.
@@ -379,6 +406,7 @@ export default defineKernel({
     rewards?.stop();
     rewards = undefined;
     resetCatalogs();
+    clearWorkBuddyCliFlagsCache();
     resetAccounts();
     const sessions = [...activeSessions.keys()];
     activeSessions.clear();
@@ -522,6 +550,7 @@ export default defineKernel({
       },
       getCachedModels: () => catalog.models,
       getCachedCommands: () => catalog.commands,
+      getCachedCliFlags: (paths) => catalog.cliFlags ?? (paths ? getCachedWorkBuddyCliFlags(paths) : null),
       getDefaultModel: () => resolvePreferredDefaultModel(host, catalog.models, catalog.currentModelId),
       onDispose: () => { activeSessions.delete(session); },
     });

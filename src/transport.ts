@@ -38,6 +38,8 @@ import {
 import {
   buildRuntimeConfigSignature,
   buildWorkBuddyEnv,
+  detectWorkBuddyCliFlags,
+  getCachedWorkBuddyCliFlags,
   hasResolvedCli,
   readCustomModels,
   resolveCliEdition,
@@ -46,6 +48,7 @@ import {
   resolveStrictMcpConfig,
   resolveWorkBuddyPaths,
   type WorkBuddyBackendKind,
+  type WorkBuddyCliFlags,
   type WorkBuddyModelInfo,
   type WorkBuddyPaths,
 } from "./runtime.ts";
@@ -298,6 +301,20 @@ function asNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function parseContextSizeTokens(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "default" || trimmed === "auto") return null;
+  const match = /^(\d+(?:\.\d+)?)([km]?)$/.exec(trimmed);
+  if (!match) return null;
+  const unit = match[2];
+  const value = Number(match[1]) * (unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 function extractContentBlocks(
   message: Record<string, unknown>,
 ): Record<string, unknown>[] {
@@ -533,6 +550,7 @@ function formatBriefDelta(
 export interface WorkBuddySessionOptions {
   getCachedModels: () => readonly WorkBuddyModelInfo[];
   getCachedCommands: () => ReadonlyArray<{ name: string; description?: string }>;
+  getCachedCliFlags?: (paths?: WorkBuddyPaths | null) => WorkBuddyCliFlags | null;
   getDefaultModel: () => string | null;
   prepareLaunch?: () => Promise<{ host: KernelHostContext; paths: WorkBuddyPaths }>;
   onDispose?: () => void;
@@ -549,6 +567,9 @@ export class WorkBuddySession implements KernelSession {
   private followDefaultModel: boolean;
   private mode: string;
   private effort: string | null;
+  private selectedContextTokens: number | null;
+  private lastResolvedPaths: WorkBuddyPaths | null = null;
+  private lastCliFlags: WorkBuddyCliFlags | null = null;
   private currentBrief: ForeignBrief | undefined;
   private pendingBriefDelta: string | null = null;
 
@@ -568,6 +589,8 @@ export class WorkBuddySession implements KernelSession {
   private childAppliedModel: string | null = null;
   private childAppliedMode: string | null = null;
   private childStartedWithEffort: string | null = null;
+  private childStartedWithContextWindowArg: number | null = null;
+  private childStartedWithAutocompactArg: string | null = null;
   private childStartedWithRuntimeSig: string | null = null;
   private childStartedBackend: WorkBuddyBackendKind | null = null;
   private childStartedWithResume = false;
@@ -613,6 +636,12 @@ export class WorkBuddySession implements KernelSession {
       : requestedModel;
     this.mode = asString(ctx.permissionMode) ?? (ctx.approvesAll ? "bypassPermissions" : "default");
     this.effort = asString(ctx.effort);
+    const hasContextSetting =
+      ctx.settings !== undefined &&
+      Object.prototype.hasOwnProperty.call(ctx.settings, "context");
+    this.selectedContextTokens = hasContextSetting
+      ? parseContextSizeTokens(ctx.settings?.context)
+      : parseContextSizeTokens(ctx.autocompact);
 
     if (ctx.resume?.id) {
       this.remoteSessionId = ctx.resume.id;
@@ -621,13 +650,85 @@ export class WorkBuddySession implements KernelSession {
     this.syncContextWindowFromModels();
   }
 
-  private syncContextWindowFromModels(): void {
+  private resolveModelInfo(modelId = this.model): WorkBuddyModelInfo | undefined {
     const models = this.opts.getCachedModels();
-    const match = this.model
-      ? models.find((m) => m.id === this.model)
-      : models[0];
-    if (match?.contextWindow && match.contextWindow > 0) {
-      this.contextWindow = match.contextWindow;
+    if (modelId) return models.find((m) => m.id === modelId);
+    return models[0];
+  }
+
+  private resolveEffectiveContextTokens(
+    modelInfo = this.resolveModelInfo(),
+    requested = this.selectedContextTokens,
+  ): number | null {
+    if (requested === null) return null;
+    const supported = modelInfo?.supportedContextLengths;
+    if (supported && supported.length > 0) {
+      return supported.includes(requested) ? requested : null;
+    }
+    const upperLimit = modelInfo?.contextWindow;
+    if (upperLimit && upperLimit > 0 && requested > upperLimit) {
+      return null;
+    }
+    return requested;
+  }
+
+  private resolveCachedCliFlags(paths?: WorkBuddyPaths | null): WorkBuddyCliFlags | null {
+    const targetPaths = paths ?? this.lastResolvedPaths;
+    const fromOpt = this.opts.getCachedCliFlags?.(targetPaths) ?? null;
+    if (fromOpt) {
+      this.lastCliFlags = fromOpt;
+      return fromOpt;
+    }
+    if (targetPaths) {
+      const fromCache = getCachedWorkBuddyCliFlags(targetPaths);
+      if (fromCache) {
+        this.lastCliFlags = fromCache;
+        return fromCache;
+      }
+    }
+    return this.lastCliFlags;
+  }
+
+  private computeDesiredContextArgs(
+    cliFlags = this.resolveCachedCliFlags(),
+    modelInfo = this.resolveModelInfo(),
+  ): { contextWindowArg: number | null; autocompactArg: string | null } {
+    const effective = this.resolveEffectiveContextTokens(modelInfo);
+    if (effective === null || !cliFlags) {
+      return { contextWindowArg: null, autocompactArg: null };
+    }
+    if (cliFlags.contextWindow) {
+      return {
+        contextWindowArg: effective,
+        autocompactArg: cliFlags.autocompact ? "auto" : null,
+      };
+    }
+    if (cliFlags.autocompact) {
+      return {
+        contextWindowArg: null,
+        autocompactArg: String(effective),
+      };
+    }
+    return { contextWindowArg: null, autocompactArg: null };
+  }
+
+  private syncContextWindowFromModels(forceReset = false): void {
+    const match = this.resolveModelInfo();
+    const effective = this.resolveEffectiveContextTokens(match);
+    const cliFlags = this.resolveCachedCliFlags();
+    if (
+      effective !== null &&
+      (this.childStartedWithContextWindowArg === effective ||
+        cliFlags?.contextWindow === true)
+    ) {
+      this.contextWindow = effective;
+      return;
+    }
+    const metaWindow = match?.defaultContextLength ?? match?.contextWindow;
+    if (metaWindow && metaWindow > 0) {
+      this.contextWindow = metaWindow;
+    } else if (forceReset) {
+      this.contextWindow = 0;
     }
   }
 
@@ -840,9 +941,19 @@ export class WorkBuddySession implements KernelSession {
           ? this.opts.getDefaultModel()
           : raw;
         this.model = nextModel;
-        this.syncContextWindowFromModels();
+        this.syncContextWindowFromModels(true);
         this.emitContextUsage(true);
+        const desiredContext = this.computeDesiredContextArgs();
+        const contextChanged =
+          this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
+          this.childStartedWithAutocompactArg !== desiredContext.autocompactArg;
         const targetChild = this.child;
+        if (contextChanged) {
+          if (targetChild && !this.activeTurn) {
+            this.stopChild();
+          }
+          return {};
+        }
         if (targetChild && this.childInitialized && this.childHasTurn && nextModel) {
           try {
             await this.sendControlToChild("set_model", { model: nextModel });
@@ -906,24 +1017,60 @@ export class WorkBuddySession implements KernelSession {
         return { mode: this.mode };
       }
       case "apply_flag_settings": {
-        const rawEffort = asRecord(request.settings).effortLevel;
-        if (rawEffort === null || typeof rawEffort === "string") {
-          this.effort = rawEffort?.trim() || null;
-          if (this.child && !this.activeTurn && this.childStartedWithEffort !== this.effort) {
-            this.stopChild();
+        const settings = asRecord(request.settings);
+        let shouldStopIdleChild = false;
+        if (Object.prototype.hasOwnProperty.call(settings, "effortLevel")) {
+          const rawEffort = settings.effortLevel;
+          if (rawEffort === null || typeof rawEffort === "string") {
+            this.effort = rawEffort?.trim() || null;
+            if (this.child && !this.activeTurn && this.childStartedWithEffort !== this.effort) {
+              shouldStopIdleChild = true;
+            }
           }
+        }
+        if (Object.prototype.hasOwnProperty.call(settings, "contextSize")) {
+          const rawContext = settings.contextSize;
+          if (
+            rawContext === null ||
+            typeof rawContext === "string" ||
+            typeof rawContext === "number"
+          ) {
+            const nextTokens = parseContextSizeTokens(rawContext);
+            if (nextTokens !== this.selectedContextTokens) {
+              this.selectedContextTokens = nextTokens;
+              this.syncContextWindowFromModels(true);
+              this.emitContextUsage(true);
+            }
+            const desiredContext = this.computeDesiredContextArgs();
+            if (
+              this.child &&
+              !this.activeTurn &&
+              (this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
+                this.childStartedWithAutocompactArg !== desiredContext.autocompactArg)
+            ) {
+              shouldStopIdleChild = true;
+            }
+          }
+        }
+        if (shouldStopIdleChild && this.child && !this.activeTurn) {
+          this.stopChild();
         }
         return {};
       }
       case "set_max_thinking_tokens":
         return {};
-      case "get_settings":
+      case "get_settings": {
+        const effectiveContext = this.resolveEffectiveContextTokens();
         return {
           applied: {
             model: this.model,
             effort: this.effort,
+            contextSize: effectiveContext !== null && this.resolveCachedCliFlags()?.contextWindow === true
+              ? String(effectiveContext)
+              : null,
           },
         };
+      }
       case "interrupt": {
         await this.interruptActiveTurn();
         return {};
@@ -1038,12 +1185,25 @@ export class WorkBuddySession implements KernelSession {
     if (this.contextWindow <= 0) {
       this.syncContextWindowFromModels();
     }
-    const autoCompact =
-      typeof this.ctx.autocompact === "number" &&
-      Number.isFinite(this.ctx.autocompact) &&
-      this.ctx.autocompact > 0
-        ? this.ctx.autocompact
-        : null;
+    const desired = this.child && this.childInitialized
+      ? {
+          contextWindowArg: this.childStartedWithContextWindowArg,
+          autocompactArg: this.childStartedWithAutocompactArg,
+        }
+      : this.computeDesiredContextArgs();
+    let autoCompactEnabled: boolean | null = null;
+    let autoCompactThreshold: number | null = null;
+    if (desired.autocompactArg === "auto") {
+      autoCompactEnabled = true;
+    } else if (desired.autocompactArg) {
+      const n = parseContextSizeTokens(desired.autocompactArg);
+      if (n !== null) {
+        autoCompactEnabled = true;
+        if (n >= 100_000 && n <= 1_000_000) {
+          autoCompactThreshold = n;
+        }
+      }
+    }
     return buildWorkBuddyContextUsage({
       used: this.contextUsed,
       maxTokens: this.contextWindow,
@@ -1052,7 +1212,8 @@ export class WorkBuddySession implements KernelSession {
       chain: this.sessionChain,
       tools: this.knownTools,
       mcpServers: this.mcpStatuses,
-      autoCompactThreshold: autoCompact,
+      autoCompactEnabled,
+      autoCompactThreshold,
     });
   }
 
@@ -1066,6 +1227,8 @@ export class WorkBuddySession implements KernelSession {
       cats: usage.categories,
       tools: this.knownTools.length,
       chain: this.sessionChain.length,
+      autoCompact: usage.isAutoCompactEnabled ?? null,
+      autoCompactThreshold: usage.autoCompactThreshold ?? null,
     });
     if (!force && sig === this.lastContextSignature) return;
     this.lastContextSignature = sig;
@@ -1508,10 +1671,16 @@ export class WorkBuddySession implements KernelSession {
     if (!this.child) return false;
     const currentSig = buildRuntimeConfigSignature(this.ctx.host, this.childStartedBackend);
     const desiredModel = this.resolveDesiredModel();
+    const desiredContext = this.computeDesiredContextArgs(
+      this.resolveCachedCliFlags(),
+      this.resolveModelInfo(desiredModel),
+    );
     return (
       this.childAppliedModel !== desiredModel ||
       this.childAppliedMode !== this.mode ||
       this.childStartedWithEffort !== this.effort ||
+      this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
+      this.childStartedWithAutocompactArg !== desiredContext.autocompactArg ||
       this.childStartedWithRuntimeSig !== currentSig
     );
   }
@@ -1604,6 +1773,16 @@ export class WorkBuddySession implements KernelSession {
       throw new Error(CLI_NOT_FOUND_MESSAGE);
     }
 
+    this.lastResolvedPaths = paths;
+    let cliFlags = this.resolveCachedCliFlags(paths);
+    if (!cliFlags && this.selectedContextTokens !== null) {
+      cliFlags = await detectWorkBuddyCliFlags(host, paths, 5_000);
+      if (this.closed || gen !== this.childGen) {
+        throw new Error("WorkBuddy session closed");
+      }
+      this.lastCliFlags = cliFlags;
+    }
+
     const env = buildWorkBuddyEnv(host, paths);
     const spawnMode = this.mode;
     const spawnEffort = this.effort;
@@ -1638,12 +1817,15 @@ export class WorkBuddySession implements KernelSession {
       args.push("--resume", this.remoteSessionId);
     }
 
-    if (
-      typeof this.ctx.autocompact === "number" &&
-      Number.isFinite(this.ctx.autocompact) &&
-      this.ctx.autocompact > 0
-    ) {
-      args.push("--autocompact", String(Math.round(this.ctx.autocompact)));
+    const desiredContext = this.computeDesiredContextArgs(
+      cliFlags,
+      this.resolveModelInfo(activeModel),
+    );
+    if (desiredContext.contextWindowArg !== null) {
+      args.push("--context-window", String(desiredContext.contextWindowArg));
+    }
+    if (desiredContext.autocompactArg !== null) {
+      args.push("--autocompact", desiredContext.autocompactArg);
     }
 
     const extraDirs = this.currentBrief?.directories ?? [];
@@ -1736,6 +1918,8 @@ export class WorkBuddySession implements KernelSession {
     this.childAppliedModel = activeModel;
     this.childAppliedMode = spawnMode;
     this.childStartedWithEffort = spawnEffort;
+    this.childStartedWithContextWindowArg = desiredContext.contextWindowArg;
+    this.childStartedWithAutocompactArg = desiredContext.autocompactArg;
     this.childStartedWithRuntimeSig = runtimeSig;
     this.childStartedBackend = paths.backend;
     this.childStartedWithResume = usedResume;
@@ -1779,6 +1963,8 @@ export class WorkBuddySession implements KernelSession {
         this.childAppliedModel = null;
         this.childAppliedMode = null;
         this.childStartedWithEffort = null;
+        this.childStartedWithContextWindowArg = null;
+        this.childStartedWithAutocompactArg = null;
         this.childStartedWithRuntimeSig = null;
         this.childStartedBackend = null;
       }
@@ -1974,6 +2160,8 @@ export class WorkBuddySession implements KernelSession {
     this.childAppliedModel = null;
     this.childAppliedMode = null;
     this.childStartedWithEffort = null;
+    this.childStartedWithContextWindowArg = null;
+    this.childStartedWithAutocompactArg = null;
     this.childStartedWithRuntimeSig = null;
     this.childStartedBackend = null;
     this.prevModelUsageTotals = null;

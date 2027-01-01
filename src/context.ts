@@ -22,6 +22,7 @@ export interface WorkBuddyContextUsageInput {
   chain?: readonly Record<string, unknown>[];
   tools?: readonly string[];
   mcpServers?: ReadonlyArray<Record<string, unknown>>;
+  autoCompactEnabled?: boolean | null;
   autoCompactThreshold?: number | null;
 }
 
@@ -359,6 +360,7 @@ export function buildWorkBuddyContextUsage({
   chain = [],
   tools = [],
   mcpServers = [],
+  autoCompactEnabled = null,
   autoCompactThreshold = null,
 }: WorkBuddyContextUsageInput): Record<string, unknown> | null {
   const safeUsed = Math.max(0, Math.round(used));
@@ -734,10 +736,16 @@ export function buildWorkBuddyContextUsage({
           }
         : undefined;
 
-  const hasAutoCompact =
+  const hasAutoCompactThreshold =
     typeof autoCompactThreshold === "number" &&
     Number.isFinite(autoCompactThreshold) &&
     autoCompactThreshold > 0;
+  const resolvedAutoCompactEnabled =
+    typeof autoCompactEnabled === "boolean"
+      ? autoCompactEnabled
+      : hasAutoCompactThreshold
+        ? true
+        : null;
 
   return {
     categories,
@@ -753,8 +761,10 @@ export function buildWorkBuddyContextUsage({
       ? { skills: { skillFrontmatter: scaledSkills } }
       : {}),
     ...(messageBreakdown ? { messageBreakdown } : {}),
-    isAutoCompactEnabled: hasAutoCompact,
-    ...(hasAutoCompact
+    ...(resolvedAutoCompactEnabled !== null
+      ? { isAutoCompactEnabled: resolvedAutoCompactEnabled }
+      : {}),
+    ...(hasAutoCompactThreshold
       ? { autoCompactThreshold: Math.round(autoCompactThreshold) }
       : {}),
   };
