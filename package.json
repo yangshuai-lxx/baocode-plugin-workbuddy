@@ -1,6 +1,6 @@
 {
   "name": "baocode-plugin-workbuddy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "BaoCode plugin for WorkBuddy Desktop and the standalone CodeBuddy CLI on Windows, macOS, and Linux",
   "type": "module",
   "license": "MIT",
@@ -20,6 +20,7 @@
     "src",
     "icon.svg",
     "README.md",
+    ".github/README.md",
     "LICENSE"
   ],
   "peerDependencies": {

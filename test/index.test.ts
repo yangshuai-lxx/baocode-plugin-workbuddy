@@ -4,7 +4,7 @@ import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import * as https from "node:https";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -35,6 +35,7 @@ import {
   probeWorkBuddyCli,
   readAuthSummary,
   readCustomModels,
+  readModelOffers,
   readSnapshotCatalog,
   resolveCliEdition,
   resolveCliFromAppCandidate,
@@ -88,6 +89,27 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+const promoStart = Date.parse("2026-12-31T08:00:00+08:00");
+const promoEnd = Date.parse("2027-01-15T00:00:00+08:00");
+
+function offerEntry(ts: number, userId = "owner", id = "standard", start = promoStart, end = promoEnd) {
+  const local = (ms: number) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 19) + "+08:00";
+  const promo = {
+    enabled: true, kind: "discount", modelIds: [id],
+    discount: { factor: 0, discountedCredits: "0x", displayMode: "replace" },
+    badge: { display: "activeOnly", label: "限时免费" },
+    schedule: { timezone: "Asia/Shanghai", validFrom: local(start), validUntil: local(end) },
+    matchers: [{ date_range: { start: local(start).slice(0, 10), end: local(end - 1).slice(0, 10) } }, { limit_authorized: false }],
+    hover: { textZh: "private-hover-text" },
+  };
+  return {
+    userId, ts, scopeHash: "scope", data: {
+      productFeaturesConfig: { ModelRateLimitCap: { lines: [{ freeId: id, paidId: "metered", allowPaidSwitch: true }] } },
+      modelPromotions: [promo],
+    },
+  };
 }
 
 afterEach(async () => {
@@ -166,7 +188,7 @@ describe("workbuddy plugin runtime helpers", () => {
     expect(list.effortsByModel?.["custom-local:deepseek-v4.1-flash"]?.length).toBe(5);
   });
 
-  test("keeps free and paid channels distinct with free label suffix while deduplicating same-tier duplicates", () => {
+  test("keeps same-name IDs selectable and separates paid channels without assuming a promotion", () => {
     const custom: WorkBuddyModelInfo[] = [
       {
         id: "custom-local:deepseek-v4.1-flash",
@@ -221,6 +243,7 @@ describe("workbuddy plugin runtime helpers", () => {
       "hy4.1-flash",
       "hy4.1-flash-paid",
       "hy4std",
+      "hy4ctrl",
       "deepseek-v4.1-flash",
     ]);
 
@@ -229,7 +252,7 @@ describe("workbuddy plugin runtime helpers", () => {
       "deepseek-v4.1-flash",
     );
     expect(zhList.models.find((m) => m.id === "hy4.1-flash")?.label).toBe(
-      "Hy4.1 flash (免费) · 0.00x",
+      "Hy4.1 flash · 0.00x",
     );
     expect(zhList.models.find((m) => m.id === "hy4.1-flash-paid")?.label).toBe(
       "Hy4.1 flash · 0.03x",
@@ -241,10 +264,12 @@ describe("workbuddy plugin runtime helpers", () => {
       "DeepSeek-V4.1-Flash · 0.11x",
     );
     expect(merged.find((m) => m.id === "hy4std")?.label).toBe("Hy4");
+    expect(zhList.models.find(m => m.id === "hy4ctrl")).toMatchObject({ label: "Hy4 (hy4ctrl) · 0.29x", group: { id: "workbuddy" } });
+    expect(zhList.models.at(-1)).toMatchObject({ id: "hy4.1-flash-paid", group: { label: "直接消耗积分" } });
 
     const enList = toModelListResult(merged, null, "en");
     expect(enList.models.find((m) => m.id === "hy4.1-flash")?.label).toBe(
-      "Hy4.1 flash (Free) · 0.00x",
+      "Hy4.1 flash · 0.00x",
     );
     expect(enList.models.find((m) => m.id === "hy4.1-flash-paid")?.label).toBe(
       "Hy4.1 flash · 0.03x",
@@ -254,10 +279,126 @@ describe("workbuddy plugin runtime helpers", () => {
     );
   });
 
+  test("keeps same-price pairs selectable without inferring free access from a paid sibling", () => {
+    const builtin = (id: string, label: string, credits?: string): WorkBuddyModelInfo =>
+      ({ id, label, credits, isCustom: false, supportedEfforts: [] });
+    const live = [
+      builtin("deepseek", "DeepSeek", "x0.11 credits"),
+      builtin("deepseek-paid", "Deepseek", "x0.11"),
+      builtin("glm-paid", "GLM", "x0.08"),
+      builtin("glm", "GLM", "x0.08 credits"),
+      builtin("unknown", "Other"),
+      builtin("unknown-paid", "Other"),
+      builtin("zero", "Zero", "0.00x credits"),
+      builtin("explicit", "Explicit"),
+    ];
+    const merged = mergeAndSortModels([], live, new Map(), [{ freeId: "explicit", paidId: "premium" }]);
+    expect(merged.map(m => m.id)).toEqual(live.map(m => m.id));
+    expect(merged.map(m => m.label)).toEqual(live.map(m => m.label));
+    const zh = toModelListResult(merged, null, "zh").models;
+    expect(zh.map(m => m.label)).toEqual([
+      "DeepSeek · 0.11x", "GLM · 0.08x", "Other", "Zero · 0.00x", "Explicit",
+      "Deepseek · 0.11x", "GLM · 0.08x", "Other",
+    ]);
+    expect(zh.filter(m => m.group?.id === "paid").map(m => m.id)).toEqual(["deepseek-paid", "glm-paid", "unknown-paid"]);
+    expect(zh.at(-1)?.description).toContain("消耗积分");
+    expect(toModelListResult(merged).models.at(-1)).toMatchObject({ group: { label: "Use Credits Directly" }, description: "Uses credits even if you have free quota left" });
+  });
+
+  test("limits offers to fresh, matching, active zero discounts, including the exact Beijing boundaries", () => {
+    const dir = makeTempDir("wb-offers-");
+    const storage = join(dir, "local_storage");
+    const file = join(storage, "entry_offers.info");
+    const show = (now: number) => readModelOffers(dir, "owner", now)?.freeThrough.get("standard");
+    expect(show(promoStart)).toBeUndefined();
+    mkdirSync(storage);
+    const save = (...items: unknown[]) => writeFileSync(file, JSON.stringify(items));
+    const entry = offerEntry(promoStart - 1);
+    save(entry, offerEntry(promoStart, "someone-else"));
+    expect(show(promoStart - 1)).toBeUndefined();
+    expect(show(promoStart)).toBe("2027-01-14");
+    expect(show(entry.ts + 86_400_000)).toBeUndefined();
+    expect(readModelOffers(dir, "other", promoStart)).toBeUndefined();
+    save(offerEntry(promoEnd - 1));
+    expect(show(promoEnd - 2)).toBeUndefined();
+    expect(show(promoEnd - 1)).toBe("2027-01-14");
+    expect(show(promoEnd)).toBeUndefined();
+    save({ ...entry, userId: undefined, ownerHash: "owner", schemaVersion: 2 });
+    expect(show(promoStart)).toBeUndefined();
+    save(entry, { ...entry, scopeHash: "other", data: { modelPromotions: [] } });
+    expect(show(promoStart)).toBeUndefined();
+    const promo = entry.data.modelPromotions[0]!;
+    for (const bad of [
+      { enabled: false }, { kind: "badge" }, { modelIds: ["metered"] }, { discount: { ...promo.discount, factor: 0.5 } },
+      { discount: { ...promo.discount, discountedCredits: "1x" } }, { schedule: { ...promo.schedule, validUntil: "bad" } },
+      { schedule: { ...promo.schedule, timezone: "UTC" } }, { matchers: [{ limit_authorized: true }] },
+      { matchers: [{ date_range: { start: "2026-12-30", end: "2027-01-14" } }, { limit_authorized: false }] },
+    ]) {
+      save(entry, { ...entry, ts: promoStart, data: { ...entry.data, modelPromotions: [{ ...promo, ...bad }] } });
+      expect(show(promoStart)).toBeUndefined();
+    }
+    save({ ...entry, data: { ...entry.data, modelPromotions: [] } });
+    expect(show(promoStart)).toBeUndefined();
+    writeFileSync(file, "[invalid]");
+    expect(show(promoStart)).toBeUndefined();
+    save({ ...entry, extra: "a".repeat(150_000) });
+    expect(show(promoStart)).toBeUndefined();
+    save(entry);
+    linkSync(file, join(dir, "other.info"));
+    expect(show(promoStart)).toBeUndefined();
+    const redirected = makeTempDir("wb-redirected-");
+    symlinkSync(storage, join(redirected, "local_storage"), process.platform === "win32" ? "junction" : "dir");
+    writeFileSync(join(storage, "entry_new.info"), JSON.stringify([entry]));
+    expect(readModelOffers(redirected, "owner", promoStart)).toBeUndefined();
+  });
+
+  test("keeps official channels, custom and ordinary lookalikes separate without changing defaults or per-ID settings", () => {
+    const dir = makeTempDir("wb-paired-");
+    mkdirSync(join(dir, "local_storage"));
+    writeFileSync(join(dir, "local_storage", "entry_current.info"), JSON.stringify([offerEntry(promoStart)]));
+    const offers = readModelOffers(dir, "owner", promoStart);
+    const model = (id: string, label = "Flash"): WorkBuddyModelInfo => ({
+      id, label, credits: "x0.11", supportedEfforts: ["high"], isCustom: false, contextWindow: 128_000,
+      supportedContextLengths: [64_000, 128_000], description: "Normal 0.11x",
+    });
+    const live = [model("metered"), model("standard", "Flash · 0.11x"), model("lookalike"),
+      model("unrelated-paid", "Other"), model("unrelated", "Another"), model("custom-paid", "Mine")];
+    const builtins = mergeAndSortModels([], live, new Map());
+    expect(resolvePreferredDefaultModel({ config: {} }, builtins)).toBe("metered");
+    const merged = mergeAndSortModels([{ ...model("custom", "Mine"), isCustom: true }], live, new Map());
+    const opts = { supportsContextWindow: true, offers };
+    const zh = toModelListResult(merged, null, "zh", "cli", opts);
+    const en = toModelListResult(merged, null, "en", "cli", opts);
+    expect(zh.models.map(m => m.id)).toEqual(["custom", "standard", "lookalike", "unrelated-paid", "unrelated", "custom-paid", "metered"]);
+    expect(zh.models[0]).toMatchObject({ label: "Mine", group: { id: "custom" } });
+    expect(zh.models[1]).toMatchObject({ label: "Flash · 限时免费", group: { id: "codebuddy" } });
+    expect(zh.models[1]?.description).toMatch(/2027-01-14.*每日额度以官方为准.*可能消耗积分/);
+    expect(en.models[1]?.label).toBe("Flash · Free for a limited time");
+    expect(en.models[1]?.description).toMatch(/2027-01-14.*daily quota.*may cost credits/);
+    expect(zh.models.filter(m => m.group?.id === "paid")).toMatchObject([{ id: "metered", label: "Flash · 0.11x" }]);
+    expect(zh.models.at(-1)?.description).toContain("消耗积分");
+    expect(JSON.stringify(zh.models[1])).not.toMatch(/0\.11|private-hover|owner/);
+    expect(resolvePreferredDefaultModel({ config: {} }, builtins, "standard")).toBe("standard");
+    expect(resolvePreferredDefaultModel({ config: { defaultModel: "metered" } }, merged)).toBe("metered");
+    const normal = toModelListResult(merged, null, "zh", "cli", { supportsContextWindow: true });
+    expect(zh.effortsByModel).toEqual(normal.effortsByModel);
+    expect(zh.contextsByModel).toEqual(normal.contextsByModel);
+    expect(normal.models.find(m => m.id === "standard")?.label).toBe("Flash · 0.11x");
+    const panel = buildStatusPanel({
+      paths: desktopPaths, account: { id: "fixture", label: "Fixture", kind: "oauth", enabled: true, backend: "desktop" },
+      models: merged, offers, defaultModel: "metered",
+      credits: { remaining: null, groups: [], expanded: true, hasDetails: false, hasOAuth: true },
+    });
+    const rows = panel.cards.find(c => c.id === "credits")!.rows!;
+    expect(rows[0]).toMatchObject({ label: "Flash", value: { zh: "限时免费（截至 2027-01-14）" } });
+    expect(rows.at(-1)).toMatchObject({ label: { zh: "Flash · 直接消耗积分", en: "Flash · Use Credits Directly" }, value: "0.11x" });
+    expect(mergeAndSortModels([], [model("metered"), model("standard")], new Map(), offers!.paidLines)[0]?.channel).toBe("paid");
+  });
+
   test("does not duplicate credits in display labels and leaves custom or unrated models unchanged", () => {
     const models: WorkBuddyModelInfo[] = [
       { id: "m-unit", label: "Hy4", isCustom: false, credits: "x0.29 credits", description: "Standard", supportedEfforts: [] },
-      { id: "m-unit-free", label: "Hy4.1 flash", isCustom: false, isFree: true, credits: "x0.00 credits", supportedEfforts: [] },
+      { id: "m-unit-free", label: "Hy4.1 flash", isCustom: false, credits: "x0.00 credits", supportedEfforts: [] },
       { id: "m-suffix-unit", label: "Theta", isCustom: false, credits: "0.15x credit", supportedEfforts: [] },
       { id: "m-unit-dup-prefix", label: "Iota (x0.29)", isCustom: false, credits: "x0.29 credits", supportedEfforts: [] },
       { id: "m-unit-dup-suffix", label: "Kappa · 0.29x", isCustom: false, credits: "x0.29 credits", supportedEfforts: [] },
@@ -267,7 +408,7 @@ describe("workbuddy plugin runtime helpers", () => {
       { id: "m-boundary", label: "Gamma 10.29x", isCustom: false, credits: "x0.29", supportedEfforts: [] },
       { id: "m-raw", label: "Delta", isCustom: false, credits: "0.5 credits", supportedEfforts: [] },
       { id: "m-none", label: "Epsilon", isCustom: false, supportedEfforts: [] },
-      { id: "m-free-none", label: "Zeta", isCustom: false, isFree: true, supportedEfforts: [] },
+      { id: "m-free-none", label: "Zeta", isCustom: false, supportedEfforts: [] },
       { id: "custom-local:x", label: "My Custom", isCustom: true, credits: "x0.99 credits", supportedEfforts: [] },
     ];
     const zh = toModelListResult(models, null, "zh");
@@ -277,8 +418,8 @@ describe("workbuddy plugin runtime helpers", () => {
 
     expect(labelOf(zh, "m-unit")).toBe("Hy4 · 0.29x");
     expect(optionOf(zh, "m-unit")).toMatchObject({ id: "m-unit", description: "x0.29 credits · Standard" });
-    expect(labelOf(zh, "m-unit-free")).toBe("Hy4.1 flash (免费) · 0.00x");
-    expect(labelOf(en, "m-unit-free")).toBe("Hy4.1 flash (Free) · 0.00x");
+    expect(labelOf(zh, "m-unit-free")).toBe("Hy4.1 flash · 0.00x");
+    expect(labelOf(en, "m-unit-free")).toBe("Hy4.1 flash · 0.00x");
     expect(labelOf(zh, "m-suffix-unit")).toBe("Theta · 0.15x");
     expect(labelOf(zh, "m-unit-dup-prefix")).toBe("Iota (x0.29)");
     expect(labelOf(zh, "m-unit-dup-suffix")).toBe("Kappa · 0.29x");
@@ -288,8 +429,8 @@ describe("workbuddy plugin runtime helpers", () => {
     expect(labelOf(zh, "m-boundary")).toBe("Gamma 10.29x · 0.29x");
     expect(labelOf(zh, "m-raw")).toBe("Delta · 0.5 credits");
     expect(labelOf(zh, "m-none")).toBe("Epsilon");
-    expect(labelOf(zh, "m-free-none")).toBe("Zeta (免费)");
-    expect(labelOf(en, "m-free-none")).toBe("Zeta (Free)");
+    expect(labelOf(zh, "m-free-none")).toBe("Zeta");
+    expect(labelOf(en, "m-free-none")).toBe("Zeta");
     expect(labelOf(zh, "custom-local:x")).toBe("My Custom");
     expect(models.find((m) => m.id === "m-unit")?.label).toBe("Hy4");
     expect(models.find((m) => m.id === "m-boundary")?.label).toBe("Gamma 10.29x");
@@ -822,6 +963,7 @@ describe("workbuddy status panel and health checks", () => {
     expect(missingApp.cards[0]?.actions?.map((a) => a.id)).toEqual(["install-cli", "open-cli-docs"]);
     expect(missingApp.cards[0]?.actions?.[0]?.confirm).toBeDefined();
     expect(buildStatusPanel({ ...setup, mode: "desktop" }).cards[0]?.actions?.map(a => a.id)).toEqual(["open-docs"]);
+    expect(buildStatusPanel({ ...setup, updatesExpanded: true })).toEqual(missingApp);
     expect(buildStatusPanel({ ...setup, arch: "arm64" }).cards[0]?.actions?.map(a => a.id)).toEqual(["open-cli-docs"]);
     expect(buildHealthResult(missing, null, [], "win32", "desktop").installCommand).toBeUndefined();
     expect(buildHealthResult(missing, null, [], "linux", "cli").installCommand).toContain("install.sh");
@@ -842,11 +984,48 @@ describe("workbuddy status panel and health checks", () => {
     expect(ready.setupStage).toBe("ready");
     expect(ready.account).toBe("纯粹、");
     expect(ready.cards[0]?.actions?.map((a) => a.id)).toEqual(["sign-in", "add-api-key", "refresh-models", "sign-out"]);
-    expect(ready.cards.at(-1)?.actions?.map((a) => a.id)).toEqual(["open-app", "open-docs"]);
+    expect(ready.cards.at(-1)?.actions?.map((a) => a.id)).toEqual(["open-app", "open-docs", "toggle-updates"]);
 
     const health = buildHealthResult(basePaths, account, [], "win32");
     expect(health.status).toBe("ready");
     expect(health.version).toBe("5.5.6");
+  });
+
+  test("toggles localized updates on the runtime card without starting the CLI or changing other cards", async () => {
+    const cli = stubCli("auto", "cli");
+    const status = () => workbuddyKernel.getStatus!(cli.hostContext);
+    const initial = await status();
+    const runtime = initial.cards.at(-1)!;
+    expect(runtime.id).toBe("runtime");
+    expect(runtime.actions?.slice(-2).map(a => a.id)).toEqual(["open-docs", "toggle-updates"]);
+    expect(runtime.actions?.at(-1)?.label).toEqual({ en: "What's new", zh: "本次更新" });
+    expect(JSON.stringify(runtime.rows)).not.toMatch(/新增功能|问题修复|New features|Bug fixes/);
+    expect(await cli.action("toggle-updates")).toEqual({ ok: true });
+    expect(cli.statuses).toHaveLength(1);
+    const open = cli.statuses[0]!;
+    expect(open.cards.slice(0, -1)).toEqual(initial.cards.slice(0, -1));
+    expect(open.cards.at(-1)?.actions?.at(-1)?.label).toEqual({ en: "Hide updates", zh: "收起更新" });
+    const rows = open.cards.at(-1)!.rows;
+    expect(rows.slice(0, -2)).toEqual(runtime.rows);
+    const [features, fixes] = rows.slice(-2);
+    expect(features?.label).toEqual({ en: "New features", zh: "新增功能" });
+    expect(features?.value).toMatchObject({
+      zh: expect.stringMatching(/智能代理分流.*\n.*倍率.*限时免费.*\n.*直接消耗积分.*\n.*自动压缩.*上下文档位/),
+      en: expect.stringMatching(/proxy routing.*\n.*rates.*limited-time free.*\n.*Use Credits Directly.*\n.*Auto-compaction.*context size/),
+    });
+    expect(fixes?.label).toEqual({ en: "Bug fixes", zh: "问题修复" });
+    expect(fixes?.value).toMatchObject({
+      zh: expect.stringMatching(/积分刷新.*签到超时\n.*上下文用量.*\n.*误标为免费/),
+      en: expect.stringMatching(/Balance refresh.*check-in timeouts\n.*context usage\n.*incorrectly marked as free/),
+    });
+    expect(await status()).toEqual(open);
+    expect(await cli.action("toggle-updates")).toEqual({ ok: true });
+    expect(cli.statuses).toHaveLength(2);
+    expect(cli.statuses[1]).toEqual(initial);
+    await cli.action("toggle-updates");
+    await workbuddyKernel.shutdown!();
+    expect(await status()).toEqual(initial);
+    expect([cli.launches(), cli.models, cli.accounts, cli.quotas, cli.opened]).toEqual([[], [], [], [], []]);
   });
 
   test("shows CLI edition row in status panel only for standalone CLI mode", () => {
@@ -1877,6 +2056,47 @@ describe("WorkBuddy browser account actions using a local CLI fixture", () => {
     }
   });
 
+  test("rechecks the signed-in profile's offers on cached model and status reads without another probe", async () => {
+    const cli = stubCli("panel-auth", "cli");
+    const ctx = cli.hostContext;
+    const pending = cli.action("sign-in");
+    const auth = await beginLogin(cli);
+    await finishLogin(cli, auth);
+    expect((await pending).ok).toBe(true);
+    await waitFor("profile model", () => cli.models.find(list => list.models.some(m => m.id === "live-fixture")));
+    const profile = cli.launches().find(l => l.pid === auth.pid)!;
+    const storage = join(profile.configDir, "local_storage");
+    mkdirSync(storage, { recursive: true });
+    const file = join(storage, "entry_current.info");
+    const now = Date.now();
+    const end = Math.floor(now / 1000) * 1000 + 30_000;
+    const entry = offerEntry(now - 10_000, fixtureAuthUser.userId, "live-fixture", now - 60_000, end);
+    const label = async () => (await workbuddyKernel.getModels!(ctx)).models[0]?.label;
+    const panel = async () => (await workbuddyKernel.getStatus!(ctx)).cards.find(c => c.id === "credits")?.rows;
+    cli.host.locale = "zh";
+    expect((await cli.action("toggle-credits")).ok).toBe(true);
+    const launches = cli.launches().length;
+    writeFileSync(file, JSON.stringify([{ ...entry, userId: "wrong" }]));
+    expect(await label()).toBe("Live model · 0.5x");
+    writeFileSync(file, JSON.stringify([entry]));
+    expect(await label()).toBe("Live model · 限时免费");
+    expect(JSON.stringify(await panel())).toContain("限时免费");
+    const clock = spyOn(Date, "now").mockReturnValue(end);
+    try {
+      expect(await label()).toBe("Live model · 0.5x");
+      expect(await panel()).toContainEqual({ label: "Live model", value: "0.5x" });
+      expect(cli.launches()).toHaveLength(launches);
+    } finally {
+      clock.mockRestore();
+    }
+    cli.host.config.cliEdition = "international";
+    expect(await panel()).toBeUndefined();
+    cli.host.config.cliEdition = "domestic";
+    writeFileSync(profile.authFile + ".logged-out", "");
+    expect(await panel()).toBeUndefined();
+    expect(JSON.stringify([cli.logs, cli.models, cli.statuses])).not.toMatch(/private-hover-text|fixture-user-123/);
+  });
+
   test("panel sign-in and sign-out refresh models, account state, and idle session processes", async () => {
     const cli = stubCli("panel-auth", "cli");
     const session = await workbuddyKernel.createSession!(cli.sessionContext());
@@ -2059,7 +2279,14 @@ describe("WorkBuddy managed account integration", () => {
       expect((await cli.action("toggle-credits")).ok).toBe(true);
       expect(card("credits").quotaGroups).toHaveLength(2);
       expect(cli.accounts.at(-1)!.accounts[0].quotaGroups).toHaveLength(2);
-      expect(JSON.stringify(card("credits"))).toContain("x0.5");
+      expect(JSON.stringify(card("credits"))).toContain("0.5x");
+      const expandedCredits = card("credits");
+      const accountUpdates = cli.accounts.length;
+      for (let i = 0; i < 2; i++) {
+        expect((await cli.action("toggle-updates")).ok).toBe(true);
+        expect(card("credits")).toEqual(expandedCredits);
+        expect(cli.accounts).toHaveLength(accountUpdates);
+      }
       expect(endpoints).toHaveLength(2);
       wait = true;
       delete cli.host.config.autoCheckin;
@@ -2480,10 +2707,15 @@ describe("WorkBuddySession stream-json state machine", () => {
         contextUsed: 0,
       }],
     });
-    const session = new WorkBuddySession(desktop.sessionContext(), {
+    const selected = runtimeMode ? "hy3-paid" : "hy3";
+    const models = mergeAndSortModels([], ["hy3-paid", "hy3"].map(id => ({
+      id, label: "Hy3", isCustom: false, supportedEfforts: [], contextWindow: 192_000, credits: "x0.03",
+    })), new Map());
+    expect(toModelListResult(models).models.map(m => m.id)).toEqual(["hy3", "hy3-paid"]);
+    const session = new WorkBuddySession(desktop.sessionContext({ model: selected }), {
       prepareLaunch: async () => ({ host: desktop.hostContext, paths }),
       getCachedCommands: () => [],
-      getCachedModels: () => [{ id: "hy3", label: "Hy3", isCustom: false, supportedEfforts: [], contextWindow: 192_000 }],
+      getCachedModels: () => models,
       getDefaultModel: () => "hy3",
     });
     testSessions.add(session);
@@ -2493,6 +2725,7 @@ describe("WorkBuddySession stream-json state machine", () => {
     const resumeIdx = launch.args.indexOf("--resume");
     expect(resumeIdx).toBeGreaterThan(-1);
     expect(launch.args[resumeIdx + 1]).toBe("legacy-desktop-remote");
+    expect(launch.args[launch.args.indexOf("--model") + 1]).toBe(selected);
     desktop.deliver(req.pid, [resultFrame("resumed ok")]);
     await resultAt(desktop.stream, 0);
   });
@@ -2979,6 +3212,30 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(next.args[next.args.indexOf("--model") + 1]).toBe("wide");
     expect(next.args[next.args.indexOf("--context-window") + 1]).toBe("400000");
     await finish(next, 1);
+  });
+
+  test("keeps the active window when result modelUsage reports model capacity", async () => {
+    const { cli, session, start } = tieredSession("context-flags", "200000");
+    const first = await start("limited");
+    const modelUsage = { hy3: { contextWindow: 500_000 } };
+    cli.deliver(first.pid, [resultFrame("limited", { modelUsage, _meta: { "codebuddy.ai/contextUsed": 194_000 } })]);
+    await resultAt(cli.stream, 0);
+    expect(await session.contextUsage()).toMatchObject({ totalTokens: 194_000, maxTokens: 200_000 });
+    expect(cli.stream.filter(f => f.subtype === "context_usage").at(-1)?.usage.maxTokens).toBe(200_000);
+
+    const second = await start("actual");
+    cli.deliver(second.pid, [
+      { type: "system", subtype: "usage_update", _meta: { "codebuddy.ai/contextWindow": 180_000 } },
+      resultFrame("actual", { modelUsage: { other: { contextWindow: 500_000 } } }),
+    ]);
+    await resultAt(cli.stream, 1);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 180_000 });
+
+    await session.rawControl("apply_flag_settings", { settings: { contextSize: "default" } });
+    const third = await start("default");
+    cli.deliver(third.pid, [resultFrame("default", { modelUsage })]);
+    await resultAt(cli.stream, 2);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 500_000 });
   });
 
   test("reports the new numeric threshold in the first idle context event", async () => {

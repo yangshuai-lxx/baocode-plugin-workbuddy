@@ -2639,7 +2639,9 @@ export class WorkBuddySession implements KernelSession {
     const metaWindow = asNumber(meta["codebuddy.ai/contextWindow"]);
     if (metaWindow !== null && metaWindow > 0) {
       this.contextWindow = Math.round(metaWindow);
-    } else {
+    } else if (this.childStartedWithContextWindowArg === null) {
+      // modelUsage can describe the model's full capacity even when the CLI
+      // is running with a smaller --context-window or reported a live limit.
       const modelUsage = asRecord(msg.modelUsage);
       const preferredModel = this.model ?? asString(msg.model);
       const preferredEntry = preferredModel

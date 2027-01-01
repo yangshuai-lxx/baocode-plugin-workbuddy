@@ -34,6 +34,7 @@ import {
   mergeAndSortModels,
   probeWorkBuddyCli,
   readCustomModels,
+  readModelOffers,
   readSnapshotFallbackModels,
   resolveCliEdition,
   resolvePreferredDefaultModel,
@@ -81,6 +82,7 @@ let rewards: Rewards | undefined;
 let unsubConfig: (() => void) | undefined;
 let lifetime = new AbortController();
 let editingModels = false;
+let updatesExpanded = false;
 
 function resetCatalogs(): void {
   for (const catalog of catalogs.values()) catalog.controller?.abort();
@@ -123,6 +125,19 @@ function catalogFor(ctx: KernelHostContext, { base, slot }: Source): Catalog {
   return catalog;
 }
 
+function currentOffers(ctx: KernelHostContext, { base, slot, store }: Source) {
+  // current() already verifies the active slot's identity and CLI site.
+  if (slot?.kind !== "oauth" || slot.backend !== base.backend ||
+      (base.backend === "cli" && store.edition !== resolveCliEdition(ctx.config))) return;
+  const uid = store.oauthInfo(slot)?.uid;
+  if (!uid) return;
+  try {
+    return readModelOffers(profileFor(ctx, slot, base).paths.configDir, uid);
+  } catch {
+    return;
+  }
+}
+
 function modelList(ctx: KernelHostContext, source: Source): ModelListResult {
   const catalog = catalogFor(ctx, source);
   const cliFlags = getCachedWorkBuddyCliFlags(source.base);
@@ -131,7 +146,7 @@ function modelList(ctx: KernelHostContext, source: Source): ModelListResult {
     source.slot?.label ?? null,
     ctx.locale,
     source.base.backend,
-    { supportsContextWindow: cliFlags?.contextWindow === true },
+    { supportsContextWindow: cliFlags?.contextWindow === true, offers: currentOffers(ctx, source) },
   );
 }
 
@@ -219,6 +234,8 @@ function buildCurrentStatus(ctx: KernelHostContext, source = current(ctx)): Plug
     paths: base,
     account: slot,
     models,
+    offers: currentOffers(ctx, source),
+    updatesExpanded,
     defaultModel: resolvePreferredDefaultModel(ctx, models, currentModelId),
     mode: resolveRuntimeMode(ctx.config),
     cliEdition: resolveCliEdition(ctx.config),
@@ -403,6 +420,7 @@ export default defineKernel({
   },
 
   async shutdown() {
+    updatesExpanded = false;
     unsubConfig?.();
     unsubConfig = undefined;
     lifetime.abort();
@@ -459,6 +477,11 @@ export default defineKernel({
         return await changeCustomModel(ctx, id, actionSignal);
       }
       if (id === "refresh-credits") return await rewardsFor(ctx).refresh(undefined, actionSignal);
+      if (id === "toggle-updates") {
+        updatesExpanded = !updatesExpanded;
+        ctx.reportStatusUpdated(buildCurrentStatus(ctx));
+        return { ok: true };
+      }
       if (id === "toggle-credits") {
         const source = current(ctx);
         source.store.setDetails(!source.store.detailsExpanded);

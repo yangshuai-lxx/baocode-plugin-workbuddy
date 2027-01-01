@@ -10,7 +10,11 @@ import type { AccountSlot } from "./accounts.ts";
 import type { QuotaGroup } from "./billing.ts";
 import { INSTALL_CLI_ACTION, nativeInstallCommand, supportsNativeInstall } from "./install.ts";
 import {
+  creditChannel,
   hasResolvedCli,
+  limitedFree,
+  modelDisplayRows,
+  type ModelOffers,
   type WorkBuddyCliEdition,
   type WorkBuddyModelInfo,
   type WorkBuddyPaths,
@@ -104,7 +108,7 @@ interface CreditsView {
   updatedAt?: number;
 }
 
-function creditsCard(credits: CreditsView, models: readonly WorkBuddyModelInfo[], account: AccountSlot | null): PluginStatusCard {
+function creditsCard(credits: CreditsView, models: readonly WorkBuddyModelInfo[], account: AccountSlot | null, offers?: ModelOffers): PluginStatusCard {
   const { remaining, groups, expanded, hasDetails, hasOAuth, updatedAt } = credits;
   const actions: PluginActionSpec[] = [];
   if (hasOAuth) {
@@ -117,7 +121,7 @@ function creditsCard(credits: CreditsView, models: readonly WorkBuddyModelInfo[]
       rows.push({ label: t("Updated", "上次更新"), value: new Date(updatedAt).toLocaleString() });
     }
   }
-  const rates = models.filter((m) => !m.isCustom && m.credits);
+  const rates = modelDisplayRows(models, offers).filter(row => row.through || row.rate);
   if (hasDetails || rates.length > 0) {
     actions.push({
       id: "toggle-credits",
@@ -125,8 +129,11 @@ function creditsCard(credits: CreditsView, models: readonly WorkBuddyModelInfo[]
         ? t("Packs and rates", "积分包与模型倍率") : rates.length ? t("Model rates", "模型倍率") : t("Credit packs", "积分包明细"),
     });
     if (expanded) {
-      for (const model of rates) {
-        rows.push({ label: model.label, value: model.credits! });
+      for (const { name, paid, through, rate } of rates) {
+        rows.push({
+          label: paid ? t(`${name} · ${creditChannel.en}`, `${name} · ${creditChannel.zh}`) : name,
+          value: through ? t(`${limitedFree.en} (through ${through})`, `${limitedFree.zh}（截至 ${through}）`) : rate,
+        });
       }
     }
   }
@@ -148,6 +155,8 @@ export function buildStatusPanel(params: {
   paths: WorkBuddyPaths;
   account: AccountSlot | null;
   models: readonly WorkBuddyModelInfo[];
+  offers?: ModelOffers;
+  updatesExpanded?: boolean;
   defaultModel: string | null;
   credits?: CreditsView;
   checkin?: PluginStatusCard | null;
@@ -224,6 +233,10 @@ export function buildStatusPanel(params: {
     };
   }
 
+  runtimeActions.push({
+    id: "toggle-updates",
+    label: params.updatesExpanded ? t("Hide updates", "收起更新") : t("What's new", "本次更新"),
+  });
   const ready = Boolean(account) || customModels.length > 0;
   const versionSummary = [
     paths.appVersion ? `App ${paths.appVersion}` : null,
@@ -295,6 +308,24 @@ export function buildStatusPanel(params: {
     }
   }
 
+  if (params.updatesExpanded) {
+    runtimeRows.push(
+      {
+        label: t("New features", "新增功能"),
+        value: t(
+          "• Smart proxy routing for domestic services\n• Model rates and limited-time free offers\n• Models under “Use Credits Directly” cost credits even if you have free quota left\n• Auto-compaction follows the selected context size",
+          "• 智能代理分流，国内官方服务可直连\n• 模型列表显示倍率和限时免费活动\n• 选择「直接消耗积分」组的模型，即使还有限免额度也会扣积分\n• 自动压缩跟随所选上下文档位调整",
+        ),
+      },
+      {
+        label: t("Bug fixes", "问题修复"),
+        value: t(
+          "• Balance refresh and check-in timeouts\n• Incorrect context usage\n• Models incorrectly marked as free",
+          "• 积分刷新和签到超时\n• 上下文用量显示错误\n• 部分模型被误标为免费",
+        ),
+      },
+    );
+  }
   const cards: PluginStatusCard[] = [{
     id: "models-account",
     title: t("Models & Account", "模型与账号"),
@@ -327,7 +358,7 @@ export function buildStatusPanel(params: {
       ...(account?.kind === "oauth" ? [SIGN_OUT_ACTION] : []),
     ],
   }];
-  if (account && credits) cards.push(creditsCard(credits, models, account));
+  if (account && credits) cards.push(creditsCard(credits, models, account, params.offers));
   if (checkin) cards.push(checkin);
   if (byok) cards.push(byok);
   cards.push({ id: "runtime", title: t("Local Runtime", "本地运行环境"), rows: runtimeRows, actions: runtimeActions });

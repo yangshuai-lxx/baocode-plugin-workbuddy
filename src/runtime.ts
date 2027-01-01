@@ -2,10 +2,16 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
+  fstatSync,
+  lstatSync,
+  opendirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
@@ -201,7 +207,7 @@ export interface WorkBuddyModelInfo {
   label: string;
   description?: string;
   isCustom: boolean;
-  isFree?: boolean;
+  channel?: "paid";
   vendor?: string;
   supportedEfforts: string[];
   defaultEffort?: string;
@@ -2026,6 +2032,123 @@ export interface PaidLinePair {
   paidId: string;
 }
 
+function readPaidLines(data: Record<string, unknown>): PaidLinePair[] {
+  const { lines } = asRecord(asRecord(data.productFeaturesConfig).ModelRateLimitCap);
+  const pairs: PaidLinePair[] = [];
+  if (Array.isArray(lines)) {
+    for (const item of lines) {
+      const line = asRecord(item);
+      const freeId = asString(line.freeId);
+      const paidId = asString(line.paidId);
+      if (freeId && paidId && freeId !== paidId) pairs.push({ freeId, paidId });
+    }
+  }
+  return pairs;
+}
+
+// Trust at most one daily quota cycle. Keep badges out of the long-lived
+// catalog, and ignore anonymous, hashed and compressed records.
+const PROMOTION_MAX_AGE = 24 * 60 * 60_000;
+
+function readStorageEntries(path: string): unknown[] {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) return [];
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const file = fstatSync(fd);
+      if (file.ino !== stat.ino || file.dev !== stat.dev || file.nlink !== 1 || file.size !== stat.size) return [];
+      const bytes = Buffer.alloc(file.size + 1);
+      if (readSync(fd, bytes, 0, bytes.length, 0) !== file.size) return [];
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, file.size)).trimStart();
+      if (!text.startsWith("[")) return [];
+      const entries = JSON.parse(text);
+      return Array.isArray(entries) ? entries : [];
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+}
+
+// Only the observed Shanghai schedule and matcher semantics are understood.
+// The authorization matcher describes the campaign, not this user's balance.
+function promotionEnd(promo: Record<string, unknown>, now: number): string | null {
+  const discount = asRecord(promo.discount);
+  const schedule = asRecord(promo.schedule);
+  const badge = asRecord(promo.badge);
+  if (promo.enabled !== true || promo.kind !== "discount" || discount.factor !== 0 ||
+      !isZeroCredits(asString(discount.discountedCredits)) || discount.displayMode !== "replace" ||
+      badge.display !== "activeOnly" || badge.label !== "限时免费" || schedule.timezone !== "Asia/Shanghai" ||
+      !Array.isArray(promo.matchers) || promo.matchers.length !== 2) return null;
+  const matchers = promo.matchers.map(asRecord);
+  const range = asRecord(matchers.find(m => m.date_range)?.date_range);
+  if (matchers.some(m => Object.keys(m).length !== 1) || !matchers.some(m => m.limit_authorized === false)) return null;
+  const from = asString(schedule.validFrom);
+  const until = asString(schedule.validUntil);
+  const format = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{3})?\+08:00$/;
+  if (!from || !until || !format.test(from) || !format.test(until)) return null;
+  const start = Date.parse(from);
+  const end = Date.parse(until);
+  if (!(start <= now && now < end)) return null;
+  const day = (ms: number) => new Date(ms + 8 * 60 * 60_000).toISOString().slice(0, 10);
+  const lastDay = day(end - 1);
+  if (day(start) !== from.slice(0, 10) || day(end) !== until.slice(0, 10) ||
+      range.start !== day(start) || range.end !== lastDay) return null;
+  return lastDay;
+}
+
+export function readModelOffers(configDir: string, uid: string, now = Date.now()) {
+  const dir = join(configDir, "local_storage");
+  let latest: Record<string, unknown> | undefined;
+  let timestamp = 0;
+  try {
+    if (!uid || !lstatSync(dir).isDirectory()) return;
+    const storage = opendirSync(dir);
+    try {
+      let files = 0;
+      for (let count = 0; ; count++) {
+        const file = storage.readSync();
+        if (!file) break;
+        if (count >= 64) return;
+        if (!file.isFile() || !/^entry_[\w-]+\.info$/.test(file.name)) continue;
+        if (++files > 16) return;
+        for (const item of readStorageEntries(join(dir, file.name))) {
+          const { userId, ts, data } = asRecord(item);
+          if (userId !== uid || typeof ts !== "number" || !Number.isSafeInteger(ts) || ts < timestamp) continue;
+          const config = asRecord(data);
+          if (!("modelPromotions" in config || "ModelRateLimitCap" in asRecord(config.productFeaturesConfig))) continue;
+          // Equally recent scopes are ambiguous. Don't pick one by file order.
+          latest = ts === timestamp ? undefined : config;
+          timestamp = ts;
+        }
+      }
+    } finally {
+      storage.closeSync();
+    }
+  } catch {
+    return;
+  }
+  if (!latest || timestamp > now || now - timestamp >= PROMOTION_MAX_AGE) return;
+  const paidLines = readPaidLines(latest);
+  const standard = new Set(paidLines.map(p => p.freeId));
+  const freeThrough = new Map<string, string>();
+  if (Array.isArray(latest.modelPromotions)) {
+    for (const item of latest.modelPromotions) {
+      const promo = asRecord(item);
+      const end = promotionEnd(promo, now);
+      if (!end || !Array.isArray(promo.modelIds)) continue;
+      for (const id of promo.modelIds) {
+        if (typeof id === "string" && standard.has(id)) freeThrough.set(id, end);
+      }
+    }
+  }
+  return { paidLines, freeThrough };
+}
+
+export type ModelOffers = ReturnType<typeof readModelOffers>;
+
 export interface SnapshotCatalogInfo {
   modelsById: Map<string, WorkBuddyModelInfo>;
   cliModelIds: string[];
@@ -2071,20 +2194,11 @@ export function readSnapshotCatalog(
       }
     }
 
-    const featuresCfg = asRecord(data.productFeaturesConfig);
-    const rateLimitCap = asRecord(featuresCfg.ModelRateLimitCap);
-    if (Array.isArray(rateLimitCap.lines)) {
-      for (const line of rateLimitCap.lines) {
-        const rec = asRecord(line);
-        const freeId = asString(rec.freeId);
-        const paidId = asString(rec.paidId);
-        if (freeId && paidId) {
-          const key = `${freeId}::${paidId}`;
-          if (!seenPaidPairs.has(key)) {
-            seenPaidPairs.add(key);
-            paidLines.push({ freeId, paidId });
-          }
-        }
+    for (const pair of readPaidLines(data)) {
+      const key = `${pair.freeId}::${pair.paidId}`;
+      if (!seenPaidPairs.has(key)) {
+        seenPaidPairs.add(key);
+        paidLines.push(pair);
       }
     }
 
@@ -2234,17 +2348,14 @@ function normalizeCliRawModels(
   return out;
 }
 
-function isFreeTierCredits(credits?: string): boolean {
+function isZeroCredits(credits: string | null): boolean {
   if (!credits) return false;
-  return /^x?0(?:\.0+)?(?:\s*credits?)?$/i.test(credits.trim());
+  const multiplier = parseCreditsMultiplier(credits);
+  return /^0(?:\.0+)?(?:\s*credits?)?$/i.test(multiplier ?? credits.trim());
 }
 
-/**
- * Merges custom models from `~/.workbuddy/models.json` with live models from the
- * CLI (or snapshot fallback), puts user custom models first, keeps paired free
- * and paid channels distinct (marking free models with `isFree: true`), and
- * deduplicates same-tier built-in models that share an identical display label.
- */
+// Distinct IDs must remain selectable even when a later profile cache is
+// the only source that distinguishes two identically named channels.
 export function mergeAndSortModels(
   customModels: readonly WorkBuddyModelInfo[],
   liveModels: readonly WorkBuddyModelInfo[],
@@ -2299,23 +2410,6 @@ export function mergeAndSortModels(
     }
   }
 
-  // Identify free-tier built-in models from `ModelRateLimitCap.lines`,
-  // `<base>` paired with `<base>-paid`, `-free` ids, or `x0.00` credits.
-  const pairedFreeIds = new Set<string>();
-  for (const pair of paidLines) {
-    if (byId.has(pair.freeId)) {
-      pairedFreeIds.add(pair.freeId);
-    }
-  }
-  for (const [id, model] of byId) {
-    if (!model.isCustom && id.endsWith("-paid")) {
-      const baseId = id.slice(0, -"-paid".length);
-      if (byId.has(baseId)) {
-        pairedFreeIds.add(baseId);
-      }
-    }
-  }
-
   // Only supplement `hy4flash-free` when live/built-in models are present.
   if (liveModels.length > 0) {
     const freeFlash = snapshotMeta.get("hy4flash-free");
@@ -2323,30 +2417,21 @@ export function mergeAndSortModels(
       byId.set(freeFlash.id, {
         ...freeFlash,
         label: "Hy4.1 flash",
-        isFree: true,
       });
     }
   }
 
   const customs: WorkBuddyModelInfo[] = [];
   const builtins: WorkBuddyModelInfo[] = [];
-  const seenBuiltinKeys = new Set<string>();
-
+  const paidIds = new Set(paidLines.filter(p => !byId.get(p.freeId)?.isCustom).map(p => p.paidId));
   for (const m of byId.values()) {
     if (m.isCustom) {
       customs.push(m);
       continue;
     }
-    const isFree =
-      m.isFree === true ||
-      pairedFreeIds.has(m.id) ||
-      m.id.endsWith("-free") ||
-      isFreeTierCredits(m.credits);
-    const normLabel = m.label.trim().toLowerCase();
-    const dedupKey = normLabel ? `${normLabel}::${isFree ? "free" : "paid"}` : "";
-    if (dedupKey && seenBuiltinKeys.has(dedupKey)) continue;
-    if (dedupKey) seenBuiltinKeys.add(dedupKey);
-    builtins.push(isFree ? { ...m, isFree: true } : m);
+    const base = m.id.endsWith("-paid") ? byId.get(m.id.slice(0, -5)) : undefined;
+    const sibling = base && !base.isCustom && base.label.trim().toLowerCase() === m.label.trim().toLowerCase();
+    builtins.push(paidIds.has(m.id) || sibling ? { ...m, channel: "paid" } : m);
   }
   return [...customs, ...builtins];
 }
@@ -2375,6 +2460,7 @@ function parseCreditsMultiplier(credits: string): string | null {
 }
 
 function formatModelCreditsLabel(credits: string): string {
+  if (isZeroCredits(credits)) return "0.00x";
   const multiplier = parseCreditsMultiplier(credits);
   return multiplier !== null ? `${multiplier}x` : credits.trim();
 }
@@ -2383,23 +2469,45 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function labelAlreadyHasCredits(
-  label: string,
-  rawCredits: string,
-  displayCredits: string,
-): boolean {
+function creditsPattern(rawCredits: string, displayCredits: string): RegExp {
   const candidates = new Set([rawCredits.trim(), displayCredits.trim()]);
   const multiplier = parseCreditsMultiplier(rawCredits);
   if (multiplier !== null) {
     candidates.add(`x${multiplier}`);
     candidates.add(`${multiplier}x`);
   }
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const pattern = new RegExp(`(?<![\\w.])${escapeRegExp(candidate)}(?![\\w.])`, "i");
-    if (pattern.test(label)) return true;
+  const variants = [...candidates].map(escapeRegExp).join("|");
+  return new RegExp(`(?<![\\w.])(?:${variants})(?![\\w.])`, "i");
+}
+
+export const creditChannel = { en: "Use Credits Directly", zh: "直接消耗积分" };
+export const limitedFree = { en: "Free for a limited time", zh: "限时免费" };
+
+// Only the menu and status panel use this order. Default selection, billing
+// and existing sessions continue to see the original catalog and model IDs.
+export function modelDisplayRows(models: readonly WorkBuddyModelInfo[], offers?: ModelOffers) {
+  const customs = new Set(models.filter(m => m.isCustom).map(m => m.id));
+  const paidIds = new Set(offers?.paidLines.filter(p => !customs.has(p.freeId)).map(p => p.paidId));
+  const rows = models.map(model => {
+    const paid = !model.isCustom && (model.channel === "paid" || paidIds.has(model.id));
+    const through = !paid && !model.isCustom ? offers?.freeThrough.get(model.id) : undefined;
+    const rate = !model.isCustom && model.credits ? formatModelCreditsLabel(model.credits) : "";
+    // Some CLI versions already include the normal rate in the name.
+    let name = model.label;
+    if (through && rate && model.credits) {
+      const match = creditsPattern(model.credits, rate).source;
+      name = name.replace(new RegExp(`\\s*(?:·\\s*|\\()?${match}(?:\\s+credits?)?\\)?$`, "i"), "").trim() || model.id;
+    }
+    return { model, paid, through, rate: through ? "" : rate, name };
+  });
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (row.model.isCustom) continue;
+    const key = `${row.paid}:${row.name.trim().toLowerCase()}`;
+    if (seen.has(key)) row.name += ` (${row.model.id})`;
+    seen.add(key);
   }
-  return false;
+  return rows.sort((a, b) => Number(a.paid) - Number(b.paid));
 }
 
 export function toModelListResult(
@@ -2407,9 +2515,11 @@ export function toModelListResult(
   account?: string | null,
   locale = "en",
   backend?: WorkBuddyBackendKind | null,
-  opts?: { supportsContextWindow?: boolean },
+  opts?: { supportsContextWindow?: boolean; offers?: ModelOffers },
 ): ModelListResult {
   const isZh = locale.toLowerCase().startsWith("zh");
+  const lang = isZh ? "zh" : "en";
+  const paidGroup = { id: "paid", label: creditChannel[lang] };
   const customGroup = {
     id: "custom",
     label: isZh ? "自定义模型" : "Custom Models",
@@ -2423,32 +2533,29 @@ export function toModelListResult(
   const contextsByModel: Record<string, KernelOption[]> = {};
   const exposeContexts = opts?.supportsContextWindow === true;
 
-  for (const m of models) {
+  for (const { model: m, paid, through, rate, name } of modelDisplayRows(models, opts?.offers)) {
     const descParts: string[] = [];
+    let displayLabel = name;
     if (m.isCustom) {
       descParts.push(isZh ? "自定义模型" : "Custom model");
-    } else if (m.credits) {
-      descParts.push(m.credits);
-    }
-    if (m.description && !m.isCustom) {
-      descParts.push(m.description);
-    }
-    const alreadyTaggedFree = /(\(免费\)|（免费）|\(free\))/i.test(m.label);
-    let displayLabel =
-      !m.isCustom && m.isFree && !alreadyTaggedFree
-        ? `${m.label}${isZh ? " (免费)" : " (Free)"}`
-        : m.label;
-    if (!m.isCustom && m.credits?.trim()) {
-      const displayCredits = formatModelCreditsLabel(m.credits);
-      if (displayCredits && !labelAlreadyHasCredits(displayLabel, m.credits, displayCredits)) {
-        displayLabel = `${displayLabel} · ${displayCredits}`;
+    } else if (through) {
+      displayLabel += ` · ${limitedFree[lang]}`;
+      descParts.push(isZh
+        ? `活动截至 ${through}（北京时间），每日额度以官方为准，用尽后可能消耗积分。`
+        : `Offer through ${through} (Beijing time). WorkBuddy sets the daily quota. Further use may cost credits.`);
+    } else {
+      if (paid) descParts.push(isZh ? "即使还有限免额度，使用此模型也会消耗积分" : "Uses credits even if you have free quota left");
+      if (m.credits) descParts.push(m.credits);
+      if (m.description) descParts.push(m.description);
+      if (rate && m.credits && !creditsPattern(m.credits, rate).test(displayLabel)) {
+        displayLabel += ` · ${rate}`;
       }
     }
     options.push({
       id: m.id,
       label: displayLabel,
       description: descParts.length > 0 ? descParts.join(" · ") : undefined,
-      group: m.isCustom ? customGroup : builtinGroup,
+      group: m.isCustom ? customGroup : paid ? paidGroup : builtinGroup,
     });
     if (m.supportedEfforts.length > 0) {
       effortsByModel[m.id] = m.supportedEfforts.map((effort) => ({
