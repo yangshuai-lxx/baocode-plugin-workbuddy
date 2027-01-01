@@ -41,12 +41,12 @@ import {
   detectWorkBuddyCliFlags,
   getCachedWorkBuddyCliFlags,
   hasResolvedCli,
-  MIN_CONTEXT_WINDOW_TOKENS,
   readCustomModels,
   resolveCliEdition,
   resolveCliSpawn,
   resolvePreferredDefaultModel,
   resolveStrictMcpConfig,
+  resolveSupportedContextTier,
   resolveWorkBuddyPaths,
   type WorkBuddyBackendKind,
   type WorkBuddyCliFlags,
@@ -569,6 +569,7 @@ export class WorkBuddySession implements KernelSession {
   private mode: string;
   private effort: string | null;
   private selectedContextTokens: number | null;
+  private legacyAutocompactTokens: number | null;
   private currentBrief: ForeignBrief | undefined;
   private pendingBriefDelta: string | null = null;
 
@@ -640,6 +641,9 @@ export class WorkBuddySession implements KernelSession {
       Object.prototype.hasOwnProperty.call(ctx.settings, "context");
     this.selectedContextTokens = hasContextSetting
       ? parseContextSizeTokens(ctx.settings?.context)
+      : null;
+    this.legacyAutocompactTokens = hasContextSetting
+      ? null
       : parseContextSizeTokens(ctx.autocompact);
 
     if (ctx.resume?.id) {
@@ -652,23 +656,18 @@ export class WorkBuddySession implements KernelSession {
   private resolveModelInfo(modelId = this.model): WorkBuddyModelInfo | undefined {
     const models = this.opts.getCachedModels();
     if (modelId) return models.find((m) => m.id === modelId);
-    return models[0];
+    return undefined;
   }
 
   private resolveEffectiveContextTokens(
     modelInfo = this.resolveModelInfo(),
     requested = this.selectedContextTokens,
   ): number | null {
-    if (requested === null) return null;
-    const supported = modelInfo?.supportedContextLengths;
-    if (supported && supported.length > 0) {
-      return supported.includes(requested) ? requested : null;
-    }
-    const upperLimit = modelInfo?.contextWindow;
-    if (upperLimit && upperLimit > 0 && requested > upperLimit) {
-      return null;
-    }
-    return requested;
+    return resolveSupportedContextTier(modelInfo, requested);
+  }
+
+  private needsCliFlagProbe(): boolean {
+    return this.selectedContextTokens !== null || this.legacyAutocompactTokens !== null;
   }
 
   private resolveCachedCliFlags(paths?: WorkBuddyPaths | null): WorkBuddyCliFlags | null {
@@ -677,7 +676,7 @@ export class WorkBuddySession implements KernelSession {
         ? this.opts.getCachedCliFlags(paths)
         : getCachedWorkBuddyCliFlags(paths);
     }
-    if (this.selectedContextTokens === null) return null;
+    if (!this.needsCliFlagProbe()) return null;
     const currentPaths = resolveWorkBuddyPaths(this.ctx.host);
     return this.opts.getCachedCliFlags
       ? this.opts.getCachedCliFlags(currentPaths)
@@ -688,25 +687,34 @@ export class WorkBuddySession implements KernelSession {
     cliFlags = this.resolveCachedCliFlags(),
     modelInfo = this.resolveModelInfo(),
   ): { contextWindowArg: number | null; autocompactArg: string | null } {
-    const effective = this.resolveEffectiveContextTokens(modelInfo);
-    if (effective === null || !cliFlags) {
+    if (!cliFlags) {
       return { contextWindowArg: null, autocompactArg: null };
     }
-    if (cliFlags.contextWindow) {
-      if (effective < MIN_CONTEXT_WINDOW_TOKENS) {
+    if (this.selectedContextTokens !== null) {
+      const effective = this.resolveEffectiveContextTokens(modelInfo);
+      if (effective === null) {
         return { contextWindowArg: null, autocompactArg: null };
       }
-      return {
-        contextWindowArg: effective,
-        autocompactArg: cliFlags.autocompact
-          ? (cliFlags.autocompactAuto ? "auto" : String(effective))
-          : null,
-      };
+      if (cliFlags.contextWindow) {
+        return {
+          contextWindowArg: effective,
+          autocompactArg: cliFlags.autocompact
+            ? (cliFlags.autocompactAuto ? "auto" : String(effective))
+            : null,
+        };
+      }
+      if (cliFlags.autocompact) {
+        return {
+          contextWindowArg: null,
+          autocompactArg: String(effective),
+        };
+      }
+      return { contextWindowArg: null, autocompactArg: null };
     }
-    if (cliFlags.autocompact) {
+    if (this.legacyAutocompactTokens !== null && cliFlags.autocompact) {
       return {
         contextWindowArg: null,
-        autocompactArg: String(effective),
+        autocompactArg: String(this.legacyAutocompactTokens),
       };
     }
     return { contextWindowArg: null, autocompactArg: null };
@@ -718,7 +726,6 @@ export class WorkBuddySession implements KernelSession {
     const cliFlags = this.resolveCachedCliFlags();
     if (
       effective !== null &&
-      effective >= MIN_CONTEXT_WINDOW_TOKENS &&
       (this.childStartedWithContextWindowArg === effective ||
         cliFlags?.contextWindow === true)
     ) {
@@ -942,8 +949,10 @@ export class WorkBuddySession implements KernelSession {
           ? this.opts.getDefaultModel()
           : raw;
         this.model = nextModel;
-        this.syncContextWindowFromModels(true);
-        this.emitContextUsage(true);
+        if (!this.activeTurn) {
+          this.syncContextWindowFromModels(true);
+          this.emitContextUsage(true);
+        }
         const desiredContext = this.computeDesiredContextArgs();
         const contextChanged =
           this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
@@ -1037,10 +1046,13 @@ export class WorkBuddySession implements KernelSession {
             typeof rawContext === "number"
           ) {
             const nextTokens = parseContextSizeTokens(rawContext);
-            if (nextTokens !== this.selectedContextTokens) {
+            if (nextTokens !== this.selectedContextTokens || this.legacyAutocompactTokens !== null) {
               this.selectedContextTokens = nextTokens;
-              this.syncContextWindowFromModels(true);
-              this.emitContextUsage(true);
+              this.legacyAutocompactTokens = null;
+              if (!this.activeTurn) {
+                this.syncContextWindowFromModels(true);
+                this.emitContextUsage(true);
+              }
             }
             const desiredContext = this.computeDesiredContextArgs();
             if (
@@ -1068,7 +1080,6 @@ export class WorkBuddySession implements KernelSession {
             effort: this.effort,
             contextSize:
               effectiveContext !== null &&
-              effectiveContext >= MIN_CONTEXT_WINDOW_TOKENS &&
               this.resolveCachedCliFlags()?.contextWindow === true
                 ? String(effectiveContext)
                 : null,
@@ -1186,10 +1197,10 @@ export class WorkBuddySession implements KernelSession {
   // --- Context usage & rewind ------------------------------------------------
 
   private buildContextUsage(): Record<string, unknown> | null {
-    if (this.contextWindow <= 0) {
+    if (this.contextWindow <= 0 && !this.child) {
       this.syncContextWindowFromModels();
     }
-    const desired = this.child && this.childInitialized
+    const desired = this.child
       ? {
           contextWindowArg: this.childStartedWithContextWindowArg,
           autocompactArg: this.childStartedWithAutocompactArg,
@@ -1691,8 +1702,21 @@ export class WorkBuddySession implements KernelSession {
 
   refreshRuntimeConfig(): void {
     if (this.closed || !this.child || this.isBusy) return;
+    const desiredModel = this.resolveDesiredModel();
+    const desiredContext = this.computeDesiredContextArgs(
+      this.resolveCachedCliFlags(),
+      this.resolveModelInfo(desiredModel),
+    );
+    const contextOrModelChanged =
+      this.childAppliedModel !== desiredModel ||
+      this.childStartedWithContextWindowArg !== desiredContext.contextWindowArg ||
+      this.childStartedWithAutocompactArg !== desiredContext.autocompactArg;
     if (this.needsChildRestart()) {
       this.stopChild();
+      if (contextOrModelChanged) {
+        this.syncContextWindowFromModels(true);
+        this.emitContextUsage(true);
+      }
     }
   }
 
@@ -1740,17 +1764,25 @@ export class WorkBuddySession implements KernelSession {
       throw new Error("WorkBuddy session closed");
     }
 
-    // A keychain lookup can outlive a cancel, an account change or a settings
-    // update. Compare the original host, never its private launch environment.
+    // A keychain lookup or CLI flag probe can outlive a cancel, an account
+    // change or a settings update. Recheck generation and config signature
+    // after every async step before updating profile state or spawning.
     let runtimeSig: string;
     let host = this.ctx.host;
     let paths: WorkBuddyPaths;
+    let cliFlags: WorkBuddyCliFlags | null = null;
     if (this.opts.prepareLaunch) {
       for (;;) {
         const authGen = this.authGeneration;
         const startSig = buildRuntimeConfigSignature(this.ctx.host);
         ({ host, paths } = await this.opts.prepareLaunch());
         if (this.closed || gen !== this.childGen) throw new Error("WorkBuddy session closed");
+        if (!hasResolvedCli(paths)) throw new Error(CLI_NOT_FOUND_MESSAGE);
+        cliFlags = this.resolveCachedCliFlags(paths);
+        if (!cliFlags && this.needsCliFlagProbe()) {
+          cliFlags = await detectWorkBuddyCliFlags(host, paths, 5_000);
+          if (this.closed || gen !== this.childGen) throw new Error("WorkBuddy session closed");
+        }
         const endSig = buildRuntimeConfigSignature(this.ctx.host);
         runtimeSig = buildRuntimeConfigSignature(this.ctx.host, paths.backend);
         if (authGen === this.authGeneration && startSig === endSig) break;
@@ -1770,18 +1802,18 @@ export class WorkBuddySession implements KernelSession {
       }
       this.remoteProfile = profile;
     } else {
-      paths = resolveWorkBuddyPaths(host);
-      runtimeSig = buildRuntimeConfigSignature(this.ctx.host, paths.backend);
-    }
-    if (!hasResolvedCli(paths)) {
-      throw new Error(CLI_NOT_FOUND_MESSAGE);
-    }
-
-    let cliFlags = this.resolveCachedCliFlags(paths);
-    if (!cliFlags && this.selectedContextTokens !== null) {
-      cliFlags = await detectWorkBuddyCliFlags(host, paths, 5_000);
-      if (this.closed || gen !== this.childGen) {
-        throw new Error("WorkBuddy session closed");
+      for (;;) {
+        const startSig = buildRuntimeConfigSignature(this.ctx.host);
+        paths = resolveWorkBuddyPaths(host);
+        if (!hasResolvedCli(paths)) throw new Error(CLI_NOT_FOUND_MESSAGE);
+        cliFlags = this.resolveCachedCliFlags(paths);
+        if (!cliFlags && this.needsCliFlagProbe()) {
+          cliFlags = await detectWorkBuddyCliFlags(host, paths, 5_000);
+          if (this.closed || gen !== this.childGen) throw new Error("WorkBuddy session closed");
+        }
+        const endSig = buildRuntimeConfigSignature(this.ctx.host);
+        runtimeSig = buildRuntimeConfigSignature(this.ctx.host, paths.backend);
+        if (startSig === endSig) break;
       }
     }
 
@@ -2087,6 +2119,12 @@ export class WorkBuddySession implements KernelSession {
     }
 
     this.childInitialized = true;
+    if (this.childStartedWithContextWindowArg !== null) {
+      this.contextWindow = this.childStartedWithContextWindowArg;
+    } else {
+      this.syncContextWindowFromModels(false);
+    }
+    this.emitContextUsage(true);
 
     if (Array.isArray(initResp.commands)) {
       const parsed: Array<{ name: string; description?: string }> = [];

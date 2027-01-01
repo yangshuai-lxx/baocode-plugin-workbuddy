@@ -26,6 +26,7 @@ import {
   expandHome,
   findBundledNode,
   getCachedWorkBuddyCliFlags,
+  getEffectiveContextTiers,
   hasResolvedCli,
   logoutWorkBuddyCli,
   mergeAndSortModels,
@@ -41,6 +42,7 @@ import {
   resolveNodeSpawn,
   resolvePreferredDefaultModel,
   resolveProxyMode,
+  resolveSupportedContextTier,
   resolveWorkBuddyPaths,
   stripProxyEnv,
   toModelListResult,
@@ -2856,6 +2858,16 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
       autocompact: false,
       autocompactAuto: false,
     });
+    expect(parseCliSupportedFlags("  --autocompact-threshold <auto|tokens>\n  --context-window-limit <tokens>")).toEqual({
+      contextWindow: false,
+      autocompact: false,
+      autocompactAuto: false,
+    });
+    expect(parseCliSupportedFlags("  --autocompact-threshold <tokens>\n  --autocompact <auto|tokens>")).toEqual({
+      contextWindow: false,
+      autocompact: true,
+      autocompactAuto: true,
+    });
 
     clearWorkBuddyCliFlagsCache();
     const modern = stubCli("context-flags", "cli");
@@ -2932,12 +2944,14 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
       "auto",
     ]);
 
-    // Switching contextSize during an active turn must NOT kill or restart it.
+    // Switching contextSize during an active turn must NOT kill it or prematurely flip reported usage.
     await session.rawControl("apply_flag_settings", { settings: { contextSize: "200000" } });
     expect(cli.launches()).toHaveLength(1);
-    cli.deliver(t1.pid, [resultFrame("turn-1 done")]);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 1_000_000, isAutoCompactEnabled: true });
+    cli.deliver(t1.pid, [resultFrame("turn-1 done", { _meta: { "codebuddy.ai/contextWindow": 1_000_000 } })]);
     await resultAt(cli.stream, 0);
     await waitForExit(t1.pid);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 200_000, isAutoCompactEnabled: true });
 
     // Next turn restarts with the new context window.
     session.rawMessage(userFrame("turn-2"));
@@ -3227,6 +3241,262 @@ describe("WorkBuddy contextSize and autocompact integration", () => {
     expect(tinyArgs).not.toContain("--autocompact");
     tinyCli.deliver(t1.pid, [resultFrame("tiny ok")]);
     await resultAt(tinyCli.stream, 0);
+    clearWorkBuddyCliFlagsCache();
+  });
+
+  test("caps merged BYOK tiers to live limits and rejects tierless or empty-metadata models while keeping legacy autocompact", async () => {
+    const custom: WorkBuddyModelInfo[] = [
+      {
+        id: "custom-local:capped",
+        label: "Capped",
+        isCustom: true,
+        supportedEfforts: [],
+        contextWindow: 400_000,
+        defaultContextLength: 400_000,
+        supportedContextLengths: [200_000, 400_000],
+      },
+    ];
+    const live: WorkBuddyModelInfo[] = [
+      {
+        id: "custom-local:capped",
+        label: "Capped",
+        isCustom: true,
+        supportedEfforts: [],
+        contextWindow: 200_000,
+      },
+      {
+        id: "tierless-500k",
+        label: "Tierless 500K",
+        isCustom: false,
+        supportedEfforts: [],
+        contextWindow: 500_000,
+      },
+      {
+        id: "tiered-400k",
+        label: "Tiered 400K",
+        isCustom: false,
+        supportedEfforts: [],
+        contextWindow: 400_000,
+        defaultContextLength: 200_000,
+        supportedContextLengths: [200_000, 400_000],
+      },
+    ];
+    const merged = mergeAndSortModels(custom, live, new Map());
+    const capped = merged.find((m) => m.id === "custom-local:capped")!;
+    expect(capped.contextWindow).toBe(200_000);
+    expect(capped.defaultContextLength).toBeUndefined();
+    expect(capped.supportedContextLengths).toEqual([200_000]);
+    expect(getEffectiveContextTiers(capped)).toEqual([]);
+    expect(resolveSupportedContextTier(capped, 400_000)).toBeNull();
+    expect(toModelListResult(merged, null, "zh", "cli", { supportsContextWindow: true }).contextsByModel?.["custom-local:capped"]).toBeUndefined();
+    expect(getEffectiveContextTiers({ contextWindow: 400_000, supportedContextLengths: [200_000, 200_000.5] })).toEqual([]);
+
+    // Switching from tiered 400K to tierless 500K must NOT carry 400K forward.
+    const cli = stubCli("context-flags", "cli");
+    const session = new WorkBuddySession(
+      cli.sessionContext({ model: "tiered-400k", settings: { context: "400000" } }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => merged,
+        getCachedCliFlags: () => ({ contextWindow: true, autocompact: true, autocompactAuto: true }),
+        getDefaultModel: () => "tiered-400k",
+      },
+    );
+    testSessions.add(session);
+    session.rawMessage(userFrame("t1"));
+    const p1 = await cli.incoming(promptIs("t1"));
+    expect(cli.launches()[0]!.args).toContain("--context-window");
+    cli.deliver(p1.pid, [resultFrame("ok1")]);
+    await resultAt(cli.stream, 0);
+
+    await session.rawControl("set_model", { model: "tierless-500k" });
+    await waitForExit(p1.pid);
+    session.rawMessage(userFrame("t2"));
+    const p2 = await cli.incoming(promptIs("t2"));
+    const args2 = cli.launches()[1]!.args;
+    expect(args2).not.toContain("--context-window");
+    expect(args2).not.toContain("--autocompact");
+    cli.deliver(p2.pid, [resultFrame("ok2")]);
+    await resultAt(cli.stream, 1);
+
+    // Switching to an unknown model with empty metadata also keeps context flags omitted.
+    const switchMissing = session.rawControl("set_model", { model: "missing-meta" });
+    const setModelReq = await cli.incoming(control("set_model"), p2.pid);
+    cli.reply(setModelReq, {});
+    await switchMissing;
+    session.rawMessage(userFrame("t3"));
+    const p3 = await cli.incoming(promptIs("t3"), p2.pid);
+    const args3 = cli.launches().find((l) => l.pid === p3.pid)!.args;
+    expect(args3).not.toContain("--context-window");
+    expect(args3).not.toContain("--autocompact");
+    cli.deliver(p3.pid, [resultFrame("ok3")]);
+    await resultAt(cli.stream, 2);
+
+    // Standalone legacy ctx.autocompact (without settings.context) stays compatible.
+    const legacyCli = stubCli("autocompact-only", "cli");
+    const legacySession = new WorkBuddySession(
+      legacyCli.sessionContext({ model: "tierless-500k", autocompact: 300_000 }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => merged,
+        getCachedCliFlags: () => ({ contextWindow: false, autocompact: true, autocompactAuto: false }),
+        getDefaultModel: () => "tierless-500k",
+      },
+    );
+    testSessions.add(legacySession);
+    legacySession.rawMessage(userFrame("legacy-ac"));
+    const lp = await legacyCli.incoming(promptIs("legacy-ac"));
+    const legacyArgs = legacyCli.launches()[0]!.args;
+    expect(legacyArgs).not.toContain("--context-window");
+    expect(legacyArgs.slice(legacyArgs.indexOf("--autocompact"), legacyArgs.indexOf("--autocompact") + 2)).toEqual([
+      "--autocompact",
+      "300000",
+    ]);
+    legacyCli.deliver(lp.pid, [resultFrame("legacy-ac ok")]);
+    await resultAt(legacyCli.stream, 0);
+  });
+
+  test("syncs cold-start 400K window after --help probe and respects real CLI-reported window", async () => {
+    clearWorkBuddyCliFlagsCache();
+    const cli = stubCli("context-flags", "cli");
+    const session = new WorkBuddySession(
+      cli.sessionContext({ model: "wide", settings: { context: "400000" } }),
+      {
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "wide",
+            label: "Wide",
+            isCustom: false,
+            supportedEfforts: [],
+            contextWindow: 1_000_000,
+            defaultContextLength: 200_000,
+            supportedContextLengths: [200_000, 400_000, 1_000_000],
+          },
+        ],
+        getDefaultModel: () => "wide",
+      },
+    );
+    testSessions.add(session);
+    // Before probing --help, reported window reflects model default.
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 200_000 });
+
+    session.rawMessage(userFrame("cold-turn"));
+    const p1 = await cli.incoming(promptIs("cold-turn"));
+    const chatLaunch = cli.launches().find((l) => l.pid === p1.pid)!;
+    expect(chatLaunch.args.slice(chatLaunch.args.indexOf("--context-window"), chatLaunch.args.indexOf("--context-window") + 2)).toEqual([
+      "--context-window",
+      "400000",
+    ]);
+    // Once initialized, usage immediately reflects the actual launched 400K window.
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 400_000, isAutoCompactEnabled: true });
+    // Real window reported by CLI overrides the estimate.
+    cli.deliver(p1.pid, [resultFrame("real window", { _meta: { "codebuddy.ai/contextWindow": 360_000 } })]);
+    await resultAt(cli.stream, 0);
+    expect(await session.contextUsage()).toMatchObject({ maxTokens: 360_000, isAutoCompactEnabled: true });
+    clearWorkBuddyCliFlagsCache();
+  });
+
+  test("rechecks authGeneration and config signature after --help probe inside spawnChild", async () => {
+    clearWorkBuddyCliFlagsCache();
+    const cli = stubCli("context-flags", "cli");
+    const slowEntry = join(cli.root, "slow-help.cjs");
+    const gateFile = join(cli.root, "help-release");
+    const startedFile = join(cli.root, "help-started");
+    writeFileSync(
+      slowEntry,
+      `const fs = require('node:fs');
+if (process.argv.includes('--help')) {
+  fs.writeFileSync(${JSON.stringify(startedFile)}, '1');
+  const wait = () => {
+    if (fs.existsSync(${JSON.stringify(gateFile)})) {
+      process.stdout.write('  --context-window <tokens>\\n  --autocompact <auto|tokens>\\n');
+      process.exit(0);
+    }
+    setTimeout(wait, 10);
+  };
+  wait();
+} else {
+  ${CLI_FIXTURE}
+}`,
+    );
+    cli.host.config.cliPath = slowEntry;
+
+    // Case 1: Account disabled while --help probe is in flight must never spawn old account.
+    let disabled = false;
+    let prepareCalls = 0;
+    const authSession = new WorkBuddySession(
+      cli.sessionContext({ model: "wide", settings: { context: "400000" } }),
+      {
+        prepareLaunch: async () => {
+          prepareCalls++;
+          if (disabled) throw new Error("This session's account is unavailable.");
+          return { host: cli.hostContext, paths: resolveWorkBuddyPaths(cli.hostContext) };
+        },
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "wide",
+            label: "Wide",
+            isCustom: false,
+            supportedEfforts: [],
+            contextWindow: 1_000_000,
+            supportedContextLengths: [200_000, 400_000],
+          },
+        ],
+        getDefaultModel: () => "wide",
+      },
+    );
+    testSessions.add(authSession);
+    authSession.rawMessage(userFrame("blocked-turn"));
+    await waitFor("help probe started", () => existsSync(startedFile));
+    disabled = true;
+    authSession.refreshAuth();
+    writeFileSync(gateFile, "1");
+    const blockedResult = await resultAt(cli.stream, 0);
+    expect(blockedResult.is_error).toBe(true);
+    expect(blockedResult.result).toContain("unavailable");
+    expect(prepareCalls).toBe(2);
+    expect(cli.launches().filter((l) => !l.args.includes("--help"))).toHaveLength(0);
+
+    // Case 2: cliPath changed while --help probe is in flight switches to the new binary.
+    clearWorkBuddyCliFlagsCache();
+    rmSync(startedFile, { force: true });
+    rmSync(gateFile, { force: true });
+    const legacyEntry = join(cli.root, "switched-legacy.cjs");
+    writeFileSync(
+      legacyEntry,
+      CLI_FIXTURE.replace("scenario === 'context-flags' || scenario === 'panel-auth-context'", "false"),
+    );
+    const configSession = new WorkBuddySession(
+      cli.sessionContext({ model: "wide", settings: { context: "400000" } }),
+      {
+        prepareLaunch: async () => ({ host: cli.hostContext, paths: resolveWorkBuddyPaths(cli.hostContext) }),
+        getCachedCommands: () => [],
+        getCachedModels: () => [
+          {
+            id: "wide",
+            label: "Wide",
+            isCustom: false,
+            supportedEfforts: [],
+            contextWindow: 1_000_000,
+            supportedContextLengths: [200_000, 400_000],
+          },
+        ],
+        getDefaultModel: () => "wide",
+      },
+    );
+    testSessions.add(configSession);
+    configSession.rawMessage(userFrame("switch-turn"));
+    await waitFor("second help probe started", () => existsSync(startedFile));
+    cli.host.config.cliPath = legacyEntry;
+    writeFileSync(gateFile, "1");
+    const switched = await cli.incoming(promptIs("switch-turn"));
+    const switchedLaunch = cli.launches().find((l) => l.pid === switched.pid)!;
+    expect(switchedLaunch.args).not.toContain("--context-window");
+    expect(switchedLaunch.args).not.toContain("--autocompact");
+    cli.deliver(switched.pid, [resultFrame("switched ok")]);
+    expect((await resultAt(cli.stream, 1)).result).toBe("switched ok");
     clearWorkBuddyCliFlagsCache();
   });
 });

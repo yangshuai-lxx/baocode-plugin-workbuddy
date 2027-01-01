@@ -1859,12 +1859,48 @@ function parseEfforts(raw: unknown): {
 function parsePositiveIntegers(raw: unknown): number[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const values = raw
-    .map((v) => asNumber(v))
-    .filter((v): v is number => v !== null)
-    .map((v) => Math.round(v))
-    .filter((v) => v > 0);
+    .filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0);
   if (values.length === 0) return undefined;
   return Array.from(new Set(values)).sort((a, b) => a - b);
+}
+
+/**
+ * Returns the validated, sorted selectable context tiers (>= 32K, safe integers,
+ * within the model's real upper limit when known). Requires at least 2 tiers so
+ * the menu, launch args, and reporting share identical eligibility rules.
+ */
+export function getEffectiveContextTiers(
+  model: Pick<WorkBuddyModelInfo, "contextWindow" | "supportedContextLengths"> | undefined | null,
+): number[] {
+  if (!model?.supportedContextLengths?.length) return [];
+  const rawLimit = asNumber(model.contextWindow);
+  const limit = rawLimit !== null ? Math.round(rawLimit) : undefined;
+  const tiers = [...new Set(
+    model.supportedContextLengths
+      .filter((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= MIN_CONTEXT_WINDOW_TOKENS)
+      .filter((n) => limit === undefined || n <= limit),
+  )].sort((a, b) => a - b);
+  return tiers.length >= 2 ? tiers : [];
+}
+
+/**
+ * Validates that `requestedTokens` belongs to the model's effective context
+ * tiers. Returns `null` for missing/tierless models, sub-32K values, or tiers
+ * outside the model's real supported set or upper limit.
+ */
+export function resolveSupportedContextTier(
+  model: Pick<WorkBuddyModelInfo, "contextWindow" | "supportedContextLengths"> | undefined | null,
+  requestedTokens: number | null,
+): number | null {
+  if (
+    requestedTokens === null ||
+    typeof requestedTokens !== "number" ||
+    !Number.isSafeInteger(requestedTokens) ||
+    requestedTokens < MIN_CONTEXT_WINDOW_TOKENS
+  ) {
+    return null;
+  }
+  return getEffectiveContextTiers(model).includes(requestedTokens) ? requestedTokens : null;
 }
 
 function parseContextWindowMeta(raw: Record<string, unknown>): {
@@ -2225,6 +2261,29 @@ export function mergeAndSortModels(
     if (!existing) {
       byId.set(custom.id, custom);
     } else {
+      const mergedContextWindow = existing.contextWindow ?? custom.contextWindow;
+      const candidateSupported =
+        existing.supportedContextLengths?.length
+          ? existing.supportedContextLengths
+          : custom.supportedContextLengths;
+      const boundedSupported = candidateSupported
+        ? candidateSupported.filter(
+            (n) =>
+              Number.isSafeInteger(n) &&
+              n > 0 &&
+              (mergedContextWindow === undefined || n <= mergedContextWindow),
+          )
+        : undefined;
+      const supportedContextLengths =
+        boundedSupported && boundedSupported.length > 0 ? boundedSupported : undefined;
+      const candidateDefault = existing.defaultContextLength ?? custom.defaultContextLength;
+      const defaultContextLength =
+        candidateDefault !== undefined &&
+        Number.isSafeInteger(candidateDefault) &&
+        candidateDefault > 0 &&
+        (mergedContextWindow === undefined || candidateDefault <= mergedContextWindow)
+          ? candidateDefault
+          : undefined;
       byId.set(custom.id, {
         ...existing,
         isCustom: true,
@@ -2232,12 +2291,9 @@ export function mergeAndSortModels(
           existing.supportedEfforts.length > 0
             ? existing.supportedEfforts
             : custom.supportedEfforts,
-        contextWindow: existing.contextWindow ?? custom.contextWindow,
-        defaultContextLength: existing.defaultContextLength ?? custom.defaultContextLength,
-        supportedContextLengths:
-          existing.supportedContextLengths?.length
-            ? existing.supportedContextLengths
-            : custom.supportedContextLengths,
+        contextWindow: mergedContextWindow,
+        defaultContextLength,
+        supportedContextLengths,
         maxOutputTokens: existing.maxOutputTokens ?? custom.maxOutputTokens,
       });
     }
@@ -2400,19 +2456,15 @@ export function toModelListResult(
         label: EFFORT_LABELS[effort] ?? effort[0]!.toUpperCase() + effort.slice(1),
       }));
     }
-    if (exposeContexts && m.supportedContextLengths && m.supportedContextLengths.length > 1) {
-      const upperLimit = m.contextWindow;
-      const lengths = [...new Set(m.supportedContextLengths)]
-        .filter(
-          (n) =>
-            Number.isFinite(n) &&
-            n >= MIN_CONTEXT_WINDOW_TOKENS &&
-            (upperLimit === undefined || n <= upperLimit),
-        )
-        .sort((a, b) => a - b);
-      if (lengths.length > 1) {
+    if (exposeContexts) {
+      const tiers = getEffectiveContextTiers(m);
+      if (tiers.length > 0) {
+        const upperLimit = m.contextWindow;
         const defaultLen =
-          m.defaultContextLength && (upperLimit === undefined || m.defaultContextLength <= upperLimit)
+          m.defaultContextLength !== undefined &&
+          Number.isSafeInteger(m.defaultContextLength) &&
+          m.defaultContextLength > 0 &&
+          (upperLimit === undefined || m.defaultContextLength <= upperLimit)
             ? m.defaultContextLength
             : undefined;
         const defaultLabel = defaultLen
@@ -2420,7 +2472,7 @@ export function toModelListResult(
           : (isZh ? "默认" : "Default");
         contextsByModel[m.id] = [
           { id: "default", label: defaultLabel },
-          ...lengths.map((len) => ({
+          ...tiers.map((len) => ({
             id: String(len),
             label: formatContextTokens(len),
           })),
@@ -2467,12 +2519,12 @@ const cliFlagsCache = new Map<string, WorkBuddyCliFlags>();
 const cliFlagsInflight = new Map<string, Promise<WorkBuddyCliFlags>>();
 
 export function parseCliSupportedFlags(helpOutput: string): WorkBuddyCliFlags {
-  const contextWindow = /(?:^|\s)--context-window(?:[\s=<]|$)/m.test(helpOutput);
-  const autocompactMatch = /(?:^|\s)--autocompact(?:[ \t]+([^\r\n]+))?/m.exec(helpOutput);
+  const contextWindow = /(?:^|[\s,])--context-window(?:[\s=<,]|$)/m.test(helpOutput);
+  const autocompactMatch = /(?:^|[\s,])--autocompact(?:([ \t=<][^\r\n]*)|(?=[,]|$))/m.exec(helpOutput);
   const autocompact = autocompactMatch !== null;
   const autocompactSpec = autocompactMatch?.[1] ?? "";
   const autocompactAuto =
-    autocompact && /<[^>]*\bauto\b[^>]*>|["']auto["']|=auto\b/i.test(autocompactSpec);
+    autocompact && /<[^>]*\bauto\b[^>]*>|["']auto["']|=auto(?:\b|$)/i.test(autocompactSpec);
   return { contextWindow, autocompact, autocompactAuto };
 }
 
